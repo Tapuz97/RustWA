@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -524,6 +527,8 @@ struct Session {
     aliases: Mutex<AliasCache>,
     contacts: Mutex<ContactProjection>,
     contact_sync: Arc<Mutex<()>>,
+    catalog_gate: Arc<Mutex<()>>,
+    catalog_epoch: Arc<AtomicU64>,
     running: Mutex<Option<Running>>,
     management: Mutex<()>,
 }
@@ -552,6 +557,8 @@ impl Session {
             }),
             contacts: Mutex::new(contacts),
             contact_sync: Arc::new(Mutex::new(())),
+            catalog_gate: Arc::new(Mutex::new(())),
+            catalog_epoch: Arc::new(AtomicU64::new(0)),
             running: Mutex::new(None),
             management: Mutex::new(()),
         }))
@@ -663,6 +670,7 @@ impl Session {
     }
 
     async fn start_with_phone(self: &Arc<Self>, phone: Option<&str>) -> Result<()> {
+        self.catalog_epoch.fetch_add(1, Ordering::SeqCst);
         let mut running = self.running.lock().await;
         if running
             .as_ref()
@@ -743,6 +751,7 @@ impl Session {
                 let session = connected_session.clone();
                 async move {
                     if let Some(session) = session.upgrade() {
+                        session.catalog_epoch.fetch_add(1, Ordering::SeqCst);
                         session.refresh_aliases(&client, true).await;
                         if let Some(owner) = client.pn().or_else(|| client.lid()) {
                             let _result =
@@ -762,6 +771,7 @@ impl Session {
                 let session = logged_out_session.clone();
                 async move {
                     if let Some(session) = session.upgrade() {
+                        session.catalog_epoch.fetch_add(1, Ordering::SeqCst);
                         let mut info = session.info.write().await;
                         info.status = "logged_out".into();
                         info.clear_qr();
@@ -857,6 +867,7 @@ impl Session {
                                 }
                             }
                             Event::Disconnected(_) => {
+                                session.catalog_epoch.fetch_add(1, Ordering::SeqCst);
                                 let mut info = session.info.write().await;
                                 if info.status != "logged_out" {
                                     info.status = "disconnected".into();
@@ -1001,7 +1012,71 @@ pub struct TransportManager {
     sessions: Arc<RwLock<HashMap<String, Arc<Session>>>>,
 }
 
+pub(crate) struct CatalogScope {
+    pub(crate) client: Arc<Client>,
+    pub(crate) owner: Jid,
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl CatalogScope {
+    pub(crate) fn verify(&self) -> Result<()> {
+        let owner = self
+            .client
+            .lid()
+            .or_else(|| self.client.pn())
+            .map(|jid| jid.to_non_ad());
+        if self.epoch.load(Ordering::SeqCst) != self.generation
+            || owner.as_ref() != Some(&self.owner)
+            || !self.client.is_logged_in()
+            || !self.client.is_socket_connected()
+        {
+            return Err(TransportError::new(
+                ErrorKind::Unavailable,
+                "WhatsApp catalog connection changed; retry the operation",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl TransportManager {
+    pub(crate) async fn begin_catalog(&self, id: &str) -> Result<CatalogScope> {
+        let session = self.session(id).await?;
+        let guard = tokio::time::timeout(
+            Duration::from_secs(40),
+            session.catalog_gate.clone().lock_owned(),
+        )
+        .await
+        .map_err(|_| {
+            TransportError::new(
+                ErrorKind::Conflict,
+                "Another catalog operation is running for this account",
+            )
+        })?;
+        let generation = session.catalog_epoch.load(Ordering::SeqCst);
+        let client = session.connected_client().await?;
+        let owner = client
+            .lid()
+            .or_else(|| client.pn())
+            .map(|jid| jid.to_non_ad())
+            .ok_or_else(|| {
+                TransportError::new(
+                    ErrorKind::Unavailable,
+                    "WhatsApp account identity is unavailable",
+                )
+            })?;
+        let scope = CatalogScope {
+            client,
+            owner,
+            epoch: session.catalog_epoch.clone(),
+            generation,
+            _guard: guard,
+        };
+        scope.verify()?;
+        Ok(scope)
+    }
     pub(crate) async fn begin_contact_sync(
         &self,
         id: &str,
@@ -1267,6 +1342,7 @@ impl TransportManager {
 
     pub async fn disconnect(&self, id: &str) -> Result<SessionInfo> {
         let session = self.session(id).await?;
+        session.catalog_epoch.fetch_add(1, Ordering::SeqCst);
         let _management = session.management.lock().await;
         let mut running = session.running.lock().await;
         fs::write(session.directory.join("paused"), b"")

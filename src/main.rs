@@ -1,5 +1,6 @@
 mod account;
 mod admin_api;
+mod catalog;
 mod groups;
 mod operations;
 mod settings;
@@ -193,6 +194,25 @@ struct SessionBusinessCategoryQuery {
     id: String,
     query: String,
     locale: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionCatalogProductCreate {
+    id: String,
+    product: account::CatalogProductInput,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionCatalogProductUpdate {
+    id: String,
+    product_id: String,
+    product: account::CatalogProductInput,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionCatalogProductId {
+    id: String,
+    product_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1060,6 +1080,63 @@ impl RustWaServer {
     }
 
     #[tool(
+        description = "Check whether WhatsApp issues catalog-owner authorization for the selected linked account, without changing any product or exposing the credential."
+    )]
+    async fn verify_catalog_authorization(
+        &self,
+        Parameters(input): Parameters<SessionId>,
+    ) -> Result<Json<account::CatalogAuthorization>, ErrorData> {
+        account::verify_catalog_authorization(&self.state.transport, &input.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Create a real WhatsApp Business catalog product with its name and images using the selected account's owner-authorized catalog connection."
+    )]
+    async fn create_catalog_product(
+        &self,
+        Parameters(input): Parameters<SessionCatalogProductCreate>,
+    ) -> Result<Json<account::CatalogProduct>, ErrorData> {
+        account::create_catalog_product(&self.state.transport, &input.id, input.product)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Edit a WhatsApp Business catalog product with the account owner's authorization. Supply complete retained product information and images."
+    )]
+    async fn update_catalog_product(
+        &self,
+        Parameters(input): Parameters<SessionCatalogProductUpdate>,
+    ) -> Result<Json<account::CatalogProduct>, ErrorData> {
+        account::update_catalog_product(
+            &self.state.transport,
+            &input.id,
+            &input.product_id,
+            input.product,
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Delete the specified real WhatsApp Business catalog product with explicit account-owner authorization."
+    )]
+    async fn delete_catalog_product(
+        &self,
+        Parameters(input): Parameters<SessionCatalogProductId>,
+    ) -> Result<Json<account::CatalogDeleteResult>, ErrorData> {
+        account::delete_catalog_product(&self.state.transport, &input.id, &input.product_id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
         description = "List the account's WhatsApp Business collections with optional pagination."
     )]
     async fn list_collections(
@@ -1422,6 +1499,7 @@ fn http_router(state: AppState) -> Router {
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
             .with_json_response(true)
+            .with_max_request_body_bytes(8 * 1024 * 1024)
             .enforce_origin_validation(),
     );
     Router::new()
@@ -1642,6 +1720,7 @@ mod tests {
             "profile",
             "groups",
             "business/catalog",
+            "business/catalog/authorization",
             "business/profile",
             "business/categories?query=coffee&locale=en-US",
             "contacts",
@@ -1704,6 +1783,18 @@ mod tests {
             ),
             ("groups/123%40g.us/picture/remove", json!({})),
             ("privacy/disappearing", json!({"duration":86400})),
+            (
+                "business/catalog/products",
+                json!({"name":"Example product","country_code_origin":"IL","images":[{"jpeg_base64":"/9j/2Q=="}]}),
+            ),
+            (
+                "business/catalog/products/123456789012345/update",
+                json!({"name":"Example product","country_code_origin":"IL","images":[{"jpeg_base64":"/9j/2Q=="}]}),
+            ),
+            (
+                "business/catalog/products/123456789012345/delete",
+                json!({}),
+            ),
         ] {
             let response = router
                 .clone()
@@ -1747,6 +1838,10 @@ mod tests {
             "remove_group_picture",
             "set_default_disappearing",
             "search_business_categories",
+            "create_catalog_product",
+            "verify_catalog_authorization",
+            "update_catalog_product",
+            "delete_catalog_product",
         ] {
             assert!(
                 tools.iter().any(|tool| tool["name"] == name),

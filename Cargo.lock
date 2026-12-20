@@ -1694,11 +1694,13 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "percent-encoding",
  "qrcode",
  "rmcp",
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tower",
  "whatsapp-rust",

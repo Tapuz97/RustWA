@@ -10,6 +10,8 @@ repository = "https://github.com/Tapuz97/RustWA"
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 base64 = "0.22"
+percent-encoding = "2.3"
+sha2 = { version = "0.11", default-features = false }
 rmcp = { version = "3.16.0", default-features = false, features = ["macros", "server", "transport-io", "transport-streamable-http-server"] }
 schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }

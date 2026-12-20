@@ -172,8 +172,10 @@ Use the executable's actual absolute path (`rustwa.exe` on Windows). For stdio-o
 | `sync_contacts` | `id` | Request replay of the contact app-state collection; synchronization can continue after the call returns |
 | `get_blocklist`, `block_contact`, `unblock_contact` | `id`, `recipient` for changes | Read and manage blocked contacts |
 | `get_business_profile`, `update_business_profile` | `id`, `profile` delta for update | Business profile and supported opening-hour fields |
-| `search_business_categories` | `id`, `query`, optional `locale` | Search the WhatsApp business category directory |
+| `search_business_categories` | `id`, `query`, optional `locale` | Request the WhatsApp business category directory when available |
 | `list_catalog`, `list_collections` | `id`, optional `limit`, `after` | Paginated catalog and collection retrieval |
+| `verify_catalog_authorization` | `id` | Check catalog-owner authorization without changing a product |
+| `create_catalog_product`, `update_catalog_product`, `delete_catalog_product` | `id`, `product` for creation or full edit, `product_id` for edit/delete | Manage real WhatsApp Business products and their images using the account's linked-owner authorization |
 | `list_labels`, `create_label`, `update_label`, `delete_label`, `assign_label` | `id`, typed label/action arguments | Business labels and custom chat lists |
 | `get_privacy`, `set_privacy` | `id`, `setting` for update | Supported account privacy values |
 | `set_default_disappearing` | `id`, `duration` in seconds | Set default disappearing-message timer for new chats |
@@ -248,6 +250,8 @@ The REST API and browser client are served on the same port as MCP.
 | GET, POST | `/api/v1/sessions/{id}/business/profile` | Business profile details and partial updates |
 | GET | `/api/v1/sessions/{id}/business/categories?query=...&locale=...` | Search business categories by name |
 | GET | `/api/v1/sessions/{id}/business/catalog`, `/business/collections` | Read catalog and collections, optional `after`, `limit` |
+| GET | `/api/v1/sessions/{id}/business/catalog/authorization` | Check account-specific owner authorization for product management |
+| POST | `/api/v1/sessions/{id}/business/catalog/products`, `/business/catalog/products/{product_id}/update`, `/business/catalog/products/{product_id}/delete` | Create, edit or delete a catalog product; upload JPEG images or retain existing WhatsApp catalog image URLs |
 | GET | `/api/v1/sessions/{id}/contacts`, `/contacts/lookup?recipient=...`, `/contacts/blocklist` | Known contacts, contact lookup and blocklist |
 | POST | `/api/v1/sessions/{id}/contacts/save`, `/contacts/sync`, `/contacts/remove`, `/contacts/block`, `/contacts/unblock` | Save/update, request contact synchronization, remove, block or unblock a direct contact |
 | GET | `/api/v1/sessions/{id}/labels` | Labels, custom lists and memberships |

@@ -366,6 +366,44 @@ async fn list_catalog(
     ))
 }
 
+async fn create_catalog_product(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<account::CatalogProductInput>,
+) -> Result<Json<account::CatalogProduct>, ApiError> {
+    Ok(Json(
+        account::create_catalog_product(&state.transport, &id, input).await?,
+    ))
+}
+
+async fn verify_catalog_authorization(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<account::CatalogAuthorization>, ApiError> {
+    Ok(Json(
+        account::verify_catalog_authorization(&state.transport, &id).await?,
+    ))
+}
+
+async fn update_catalog_product(
+    State(state): State<AppState>,
+    Path((id, product)): Path<(String, String)>,
+    Json(input): Json<account::CatalogProductInput>,
+) -> Result<Json<account::CatalogProduct>, ApiError> {
+    Ok(Json(
+        account::update_catalog_product(&state.transport, &id, &product, input).await?,
+    ))
+}
+
+async fn delete_catalog_product(
+    State(state): State<AppState>,
+    Path((id, product)): Path<(String, String)>,
+) -> Result<Json<account::CatalogDeleteResult>, ApiError> {
+    Ok(Json(
+        account::delete_catalog_product(&state.transport, &id, &product).await?,
+    ))
+}
+
 async fn list_collections(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -646,6 +684,22 @@ pub fn router() -> Router<AppState> {
             post(reset_group_invite),
         )
         .route("/api/v1/sessions/{id}/business/catalog", get(list_catalog))
+        .route(
+            "/api/v1/sessions/{id}/business/catalog/authorization",
+            get(verify_catalog_authorization),
+        )
+        .route(
+            "/api/v1/sessions/{id}/business/catalog/products",
+            post(create_catalog_product).layer(DefaultBodyLimit::max(MAX_IMAGE_JSON_BYTES)),
+        )
+        .route(
+            "/api/v1/sessions/{id}/business/catalog/products/{product}/update",
+            post(update_catalog_product).layer(DefaultBodyLimit::max(MAX_IMAGE_JSON_BYTES)),
+        )
+        .route(
+            "/api/v1/sessions/{id}/business/catalog/products/{product}/delete",
+            post(delete_catalog_product),
+        )
         .route(
             "/api/v1/sessions/{id}/business/collections",
             get(list_collections),

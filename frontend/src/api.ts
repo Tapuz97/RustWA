@@ -22,15 +22,30 @@ export async function request<T>(path: string, body?: object): Promise<T> {
       headers["X-CSRF-Token"] = session.csrf_token;
     }
   }
-  const response = await fetch(localPath(path), {
-    method: body === undefined ? "GET" : "POST", headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-    cache: "no-store", signal: AbortSignal.timeout(25000), credentials: "same-origin",
-  });
+  const catalogWrite = body !== undefined && path.includes("/business/catalog/products");
+  const contactSync = body !== undefined && path.endsWith("/contacts/sync");
+  const catalogRead = body === undefined && (path.includes("/business/catalog") || path.includes("/business/collections"));
+  const timeout = catalogWrite || contactSync ? 95000 : catalogRead ? 65000 : 25000;
+  const interruptedCatalog = "The catalog request was interrupted. Refresh the catalog before retrying because WhatsApp may have accepted the change.";
+  let response: Response;
+  try {
+    response = await fetch(localPath(path), {
+      method: body === undefined ? "GET" : "POST", headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store", signal: AbortSignal.timeout(timeout), credentials: "same-origin",
+    });
+  } catch (error) {
+    if (catalogWrite) throw new Error(interruptedCatalog);
+    if (contactSync) throw new Error("Contact synchronization may still be running. Refresh contacts before requesting another sync.");
+    throw error;
+  }
   const data = await response.json().catch(() => null);
   if (response.status === 401 && csrfEndpoint) { location.assign("/login"); throw new Error("Sign in to continue"); }
-  if (!response.ok) throw new Error(data?.error || `Request failed (${response.status})`);
-  if (data === null) throw new Error("The server returned an invalid response");
+  if (!response.ok) {
+    if (catalogWrite && response.status === 503 && (!data?.error || data.error === "RustWA is temporarily unavailable")) throw new Error(interruptedCatalog);
+    throw new Error(data?.error || `Request failed (${response.status})`);
+  }
+  if (data === null) throw new Error(catalogWrite ? interruptedCatalog : "The server returned an invalid response");
   return data as T;
 }
 
@@ -49,9 +64,9 @@ export interface BusinessProfile {
   categories?: {id: string; name: string}[];
   business_hours?: {timezone?: string; config?: {day_of_week: string; mode: string; open_time?: number | string | null; close_time?: number | string | null}[]};
 }
-export interface Product {id: string; name: string; description?: string; retailer_id?: string; price_amount_1000?: number | string | null; currency?: string | null; image_url?: string | null; is_hidden?: boolean; availability?: string; review_status?: string}
+export interface Product {id: string; name: string; description?: string; retailer_id?: string; price_amount_1000?: number | string | null; currency?: string | null; image_url?: string | null; image_urls?: string[]; images_complete?: boolean; has_video?: boolean; unsupported_details?: boolean; url?: string | null; country_code_origin?: string | null; origin_exempt?: boolean; is_hidden?: boolean; availability?: string; review_status?: string}
 export interface Collection {id: string; name: string; products?: Product[]; review_status?: string; items_may_be_truncated?: boolean}
-export interface Catalog {products: Product[]; after_cursor?: string | null; before_cursor?: string | null}
+export interface Catalog {products: Product[]; source?: "linked_catalog" | "owner_catalog"; product_writes_supported?: boolean; after_cursor?: string | null; before_cursor?: string | null}
 export interface Collections {collections: Collection[]; after_cursor?: string | null}
 export interface LabelItem {id: string; name: string; color?: number | null; custom?: boolean; list_type?: number | string | null; immutable?: boolean; editable?: boolean; assignable?: boolean}
 export interface Membership {label_id: string; chat: string}

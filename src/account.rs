@@ -14,6 +14,10 @@ use whatsapp_rust::{
     PushNameOutcome, TextStatusExpiry, WAPatchName,
 };
 
+pub use crate::catalog::{
+    CatalogAuthorization, CatalogDeleteResult, CatalogProductInput, create_catalog_product,
+    delete_catalog_product, update_catalog_product, verify_catalog_authorization,
+};
 use crate::transport::{
     ContactObservation, ErrorKind, TransportError, TransportManager, parse_recipient,
 };
@@ -939,6 +943,13 @@ pub struct CatalogProduct {
     pub price_amount_1000: Option<i64>,
     pub currency: Option<String>,
     pub image_url: Option<String>,
+    pub image_urls: Vec<String>,
+    pub images_complete: bool,
+    pub has_video: bool,
+    pub unsupported_details: bool,
+    pub url: Option<String>,
+    pub country_code_origin: Option<String>,
+    pub origin_exempt: bool,
     pub is_hidden: Option<bool>,
     pub availability: Option<String>,
     pub review_status: Option<String>,
@@ -951,9 +962,21 @@ impl From<Product> for CatalogProduct {
                 .request_image_url
                 .as_ref()
                 .or(image.original_image_url.as_ref())
-                .filter(|url| url.starts_with("https://"))
+                .filter(|url| crate::catalog::trusted_image_url(url))
                 .cloned()
         });
+        let image_urls: Vec<_> = product
+            .images
+            .iter()
+            .filter_map(|image| {
+                image
+                    .original_image_url
+                    .as_ref()
+                    .filter(|url| crate::catalog::trusted_image_url(url))
+                    .cloned()
+            })
+            .collect();
+        let images_complete = !image_urls.is_empty() && image_urls.len() == product.images.len();
         Self {
             id: product.id,
             name: product.name,
@@ -962,6 +985,15 @@ impl From<Product> for CatalogProduct {
             price_amount_1000: product.price.as_ref().map(|price| price.amount_1000),
             currency: product.price.and_then(|price| price.currency),
             image_url,
+            image_urls,
+            images_complete,
+            has_video: !product.videos.is_empty(),
+            unsupported_details: product.sale_price.is_some()
+                || product.importer_name.is_some()
+                || product.importer_address.is_some(),
+            url: product.url,
+            country_code_origin: product.country_code_origin,
+            origin_exempt: product.compliance_category.as_deref() == Some("COUNTRY_ORIGIN_EXEMPT"),
             is_hidden: product.is_hidden,
             availability: product
                 .availability
@@ -976,6 +1008,9 @@ pub struct CatalogPage {
     pub products: Vec<CatalogProduct>,
     pub after_cursor: Option<String>,
     pub before_cursor: Option<String>,
+    pub source: &'static str,
+    pub product_writes_supported: bool,
+    pub collection_writes_supported: bool,
 }
 
 fn catalog_limit(limit: Option<u32>, after: Option<&str>) -> Result<u32> {
@@ -1020,21 +1055,31 @@ pub async fn list_catalog(
     limit: Option<u32>,
 ) -> Result<CatalogPage> {
     let limit = catalog_limit(limit, after)?;
-    let client = manager.client_for(id).await?;
-    let jid = own_jid(&client)?;
+    let scope = manager.begin_catalog(id).await?;
+    // MEX is the current linked-device catalog query, with owner LID preferred.
+    // The SDK-authenticated owner query is the fallback when MEX isn't served.
+    if let Ok(page) = crate::catalog::read_catalog_mex(&scope, after, limit).await {
+        return Ok(page);
+    }
+    scope.verify()?;
     let mut options = CatalogOptions::default().with_limit(limit);
     if let Some(after) = after {
         options = options.with_after(after);
     }
-    let page = client
+    let page = scope
+        .client
         .business()
-        .get_catalog(&jid, &options)
+        .get_catalog(&scope.owner, &options)
         .await
         .map_err(catalog_error)?;
+    scope.verify()?;
     Ok(CatalogPage {
         products: page.products.into_iter().map(Into::into).collect(),
         after_cursor: page.after_cursor,
         before_cursor: page.before_cursor,
+        source: "owner_catalog",
+        product_writes_supported: true,
+        collection_writes_supported: false,
     })
 }
 
@@ -1060,19 +1105,20 @@ pub async fn list_collections(
     limit: Option<u32>,
 ) -> Result<CollectionsPage> {
     let limit = catalog_limit(limit, after)?;
-    let client = manager.client_for(id).await?;
-    let jid = own_jid(&client)?;
+    let scope = manager.begin_catalog(id).await?;
     let mut options = CollectionOptions::default()
         .with_collection_limit(limit)
         .with_item_limit(COLLECTION_ITEM_LIMIT);
     if let Some(after) = after {
         options = options.with_after(after);
     }
-    let page = client
+    let page = scope
+        .client
         .business()
-        .get_collections(&jid, &options)
+        .get_collections(&scope.owner, &options)
         .await
         .map_err(catalog_error)?;
+    scope.verify()?;
     Ok(CollectionsPage {
         collections: page
             .collections

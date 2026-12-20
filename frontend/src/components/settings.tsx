@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Plus, RefreshCw, Pencil, Trash2, Copy, ArrowRight, Smartphone, UserRound, Shield, Tag, ShoppingBag, Users, Contact, Globe, Server, Save, Ban, UserPlus } from "lucide-react";
+import { Plus, RefreshCw, Pencil, Trash2, Copy, ArrowRight, Smartphone, UserRound, Shield, Tag, ShoppingBag, Users, Contact, Globe, Server, Save, Ban, UserPlus, ArrowUp, ArrowDown } from "lucide-react";
 import { toast } from "sonner";
 import { isPossiblePhoneNumber } from "react-phone-number-input";
 import { GroupsSettings } from "@/components/groups";
@@ -125,13 +125,93 @@ function BusinessForm({data,path,reload}: {data:BusinessProfile;path:string;relo
 function lines(value:string){return value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);}
 function BusinessSettings({path}: {path:string}){const r=useResource<BusinessProfile>(`${path}/business/profile`);return r.loading?<Loading/>:r.error?<ErrorNote message={r.error} onRetry={r.reload}/>:r.data?<BusinessForm key={JSON.stringify(r.data)} path={path} data={r.data} reload={r.reload}/>:null;}
 
-function ProductRow({product}:{product:Product}){
-  const image=imageUrl(product.image_url);const n=Number(product.price_amount_1000);const price=product.price_amount_1000!=null&&Number.isFinite(n)?`${(n/1000).toFixed(2)} ${product.currency||""}`:"";
-  return <div className="record product-row">{image?<img src={image} loading="lazy" alt=""/>:<div className="product-placeholder"><ShoppingBag size={18}/></div>}<div className="min-w-0 flex-1"><strong>{product.name || product.id}</strong><p className="muted truncate">{product.description||product.retailer_id||product.id}</p><p className="muted text-xs">{[product.availability,product.review_status,product.is_hidden?"Hidden":""].filter(Boolean).join(" · ")}</p></div><div className="mono text-right">{price}</div></div>;
+function priceText(amount:Product["price_amount_1000"]) {
+  const integer=String(amount??"");
+  if(!/^\d+$/.test(integer))return "";
+  const padded=integer.padStart(4,"0");
+  const fraction=padded.slice(-3).replace(/0+$/,"");
+  return padded.slice(0,-3)+(fraction?`.${fraction}`:"");
 }
-function CatalogSettings({path}: {path:string}){
+function priceUnits(value:string){
+  const [whole,fraction=""]=value.trim().split(".");
+  if(!/^\d+$/.test(whole)||!/^\d{0,3}$/.test(fraction)||value.trim().split(".").length>2)return null;
+  const result=BigInt(whole)*1000n+BigInt(fraction.padEnd(3,"0"));
+  return result<=BigInt(Number.MAX_SAFE_INTEGER)?Number(result):null;
+}
+function productEditable(product:Product){return product.has_video!==true&&product.unsupported_details!==true&&product.images_complete!==false&&Array.isArray(product.image_urls);}
+function ProductRow({product,onEdit,onDelete,busy}: {product:Product;onEdit?:(product:Product)=>void;onDelete?:(product:Product)=>void;busy?:boolean}) {
+  const image=imageUrl(product.image_url);const price=priceText(product.price_amount_1000);
+  return <div className="flex flex-col gap-2 border-b last:border-b-0 py-3"><div className="record product-row !p-0 !border-0">{image?<img src={image} loading="lazy" alt=""/>:<div className="product-placeholder"><ShoppingBag size={18}/></div>}<div className="min-w-0 flex-1"><strong className="break-words">{product.name||product.id}</strong><p className="muted truncate">{product.description||product.retailer_id||product.id}</p><p className="muted text-xs">{[product.availability,product.review_status,product.is_hidden===true?"Hidden":product.is_hidden===false?"Visible":""].filter(Boolean).join(" · ")}</p></div><div className="mono text-right break-all">{price!==""?`${price} ${product.currency||""}`:""}</div></div>
+    {(onEdit||onDelete)&&<div className="flex gap-2 flex-wrap items-center sm:pl-14">{onEdit&&productEditable(product)&&<Button type="button" size="sm" variant="outline" disabled={busy} aria-label={`Edit ${product.name||product.id}`} onClick={()=>onEdit(product)}><Pencil/> Edit</Button>}{onDelete&&<Button type="button" size="sm" variant="outline" disabled={busy} aria-label={`Delete ${product.name||product.id}`} onClick={()=>onDelete(product)}><Trash2/> Delete</Button>}{onEdit&&!productEditable(product)&&<span className="field-note">{product.has_video?"Edit the product in WhatsApp Business to preserve its video.":product.unsupported_details?"Edit in WhatsApp Business to preserve additional product details such as sale pricing, options or compliance information.":"Original images are unavailable for safe editing."}</span>}</div>}
+  </div>;
+}
+
+type CatalogImage = {url:string;jpeg_base64?:never}|{jpeg_base64:string;url?:never};
+const catalogMaxImages=10;
+const catalogMaxBytes=5*1024*1024;
+function jpegBytes(base64:string){return Math.floor(base64.length*3/4)-(base64.endsWith("==")?2:base64.endsWith("=")?1:0);}
+function imageDraft(product?:Product){return (product?.image_urls||[]).map(url=>({url} as CatalogImage));}
+function CatalogProductDialog({product,open,onOpenChange,save,busy,mutationError}: {product?:Product;open:boolean;onOpenChange:(open:boolean)=>void;save:(body:object)=>Promise<boolean>;busy:boolean;mutationError:string}) {
+  const [name,setName]=useState(product?.name||""),[description,setDescription]=useState(product?.description||""),[retailerId,setRetailerId]=useState(product?.retailer_id||""),[url,setUrl]=useState(product?.url||"");
+  const [price,setPrice]=useState(priceText(product?.price_amount_1000)),[currency,setCurrency]=useState(product?.currency||""),[origin,setOrigin]=useState(product?.origin_exempt?"":product?.country_code_origin||"");
+  const [originExempt,setOriginExempt]=useState(product?.origin_exempt===true);
+  const [visibility,setVisibility]=useState(product?product.is_hidden===true?"hidden":product.is_hidden===false?"visible":"unchanged":"visible");
+  const [images,setImages]=useState<CatalogImage[]>(()=>imageDraft(product));const [processing,setProcessing]=useState(false),[error,setError]=useState("");
+  function reorder(index:number,offset:number){setImages(previous=>{const next=[...previous];[next[index],next[index+offset]]=[next[index+offset],next[index]];return next;});}
+  async function addImages(files:FileList|null){
+    if(!files?.length||processing||busy)return;setError("");
+    if(images.length+files.length>catalogMaxImages){setError("Choose up to ten product images in total.");return;}
+    setProcessing(true);
+    try{
+      const additions:CatalogImage[]=[];
+      let bytes=images.reduce((total,image)=>total+(image.jpeg_base64?jpegBytes(image.jpeg_base64):0),0);
+      for(const file of Array.from(files)){
+        const jpeg_base64=await jpegBase64(file);bytes+=jpegBytes(jpeg_base64);
+        if(bytes>catalogMaxBytes)throw new Error("Converted product images must total no more than 5 MB.");
+        additions.push({jpeg_base64});
+      }
+      setImages(previous=>[...previous,...additions]);
+    }catch(e){setError((e as Error).message);}finally{setProcessing(false);}
+  }
+  async function submit(e:FormEvent){
+    e.preventDefault();setError("");if(processing||busy)return;
+    const amount=price.trim()?priceUnits(price):null,code=currency.trim().toUpperCase();
+    if(!name.trim()||!images.length||images.length>catalogMaxImages){setError("Enter a product name and choose one to ten images.");return;}
+    if(price.trim()&&amount===null){setError("Enter a non-negative price with at most three decimal places.");return;}
+    if(Boolean(price.trim())!==Boolean(code)||code&&!/^[A-Z]{3}$/.test(code)){setError("Provide both a price and a three-letter currency code, such as ILS.");return;}
+    if(!originExempt&&!/^[A-Z]{2}$/.test(origin.trim().toUpperCase())){setError("Choose a two-letter country of origin code, such as IL, or explicitly select an exemption.");return;}
+    const body={name:name.trim(),...(description.trim()?{description:description.trim()}:{}),...(retailerId.trim()?{retailer_id:retailerId.trim()}:{}),...(url.trim()?{url:url.trim()}:{}),...(amount!==null?{price_amount_1000:amount,currency:code}:{}),...(visibility!=="unchanged"?{is_hidden:visibility==="hidden"}:{}),...(originExempt?{origin_exempt:true}:{country_code_origin:origin.trim().toUpperCase()}),images};
+    if(await save(body))onOpenChange(false);
+  }
+  return <Dialog open={open} onOpenChange={next=>{if(!next&&!busy&&!processing)onOpenChange(false);}}><DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-[560px]"><DialogHeader><DialogTitle>{product?"Edit product":"Add product"}</DialogTitle><DialogDescription>Changes are sent to the selected WhatsApp Business account.</DialogDescription></DialogHeader><form className="flex flex-col gap-4" onSubmit={submit}>
+    <Field><FieldLabel htmlFor="product-name">Product name</FieldLabel><Input id="product-name" value={name} required onChange={e=>setName(e.target.value)}/></Field>
+    <Field><FieldLabel htmlFor="product-description">Description</FieldLabel><Textarea id="product-description" rows={3} value={description} onChange={e=>setDescription(e.target.value)}/></Field>
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3"><Field><FieldLabel htmlFor="product-price">Price</FieldLabel><Input id="product-price" inputMode="decimal" placeholder="49.90" maxLength={19} value={price} onChange={e=>setPrice(e.target.value)}/></Field><Field><FieldLabel htmlFor="product-currency">Currency</FieldLabel><Input id="product-currency" maxLength={3} placeholder="ILS" value={currency} onChange={e=>setCurrency(e.target.value.toUpperCase())}/></Field></div>
+    <Field><FieldLabel htmlFor="product-code">Product code</FieldLabel><Input id="product-code" value={retailerId} onChange={e=>setRetailerId(e.target.value)}/></Field>
+    <Field><FieldLabel htmlFor="product-url">Product website</FieldLabel><Input id="product-url" type="url" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://example.com/product"/></Field>
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3"><Field><FieldLabel htmlFor="product-origin">Country of origin</FieldLabel><Input id="product-origin" placeholder="IL" maxLength={2} required={!originExempt} disabled={originExempt} value={origin} onChange={e=>setOrigin(e.target.value.toUpperCase())}/><label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={originExempt} onChange={e=>{setOriginExempt(e.target.checked);if(e.target.checked)setOrigin("");}}/> Country of origin exemption</label></Field><Field><FieldLabel htmlFor="product-visibility">Visibility</FieldLabel><select className="select-control" id="product-visibility" value={visibility} onChange={e=>setVisibility(e.target.value)}>{product&&<option value="unchanged">Keep current</option>}<option value="visible">Visible</option><option value="hidden">Hidden</option></select></Field></div>
+    {product?.availability&&<FieldDescription>Availability: {product.availability} (managed by WhatsApp Business).</FieldDescription>}
+    <FieldDescription>{product?"Optional fields left blank during editing preserve their existing values.":"Optional fields can be omitted when creating a product."}</FieldDescription>
+    <Field><FieldLabel htmlFor="product-images">Product images ({images.length}/{catalogMaxImages})</FieldLabel><Input id="product-images" type="file" accept="image/*" multiple disabled={processing||busy||images.length>=catalogMaxImages} onChange={e=>{void addImages(e.target.files);e.currentTarget.value="";}}/><FieldDescription>Provide one to ten images. Existing originals are retained unless removed. New JPEG uploads must total no more than 5 MB.</FieldDescription>{processing&&<Loading/>}
+      <div className="record-list">{images.map((image,index)=><div key={index} className="record flex-wrap"><img src={image.url?imageUrl(image.url)||undefined:`data:image/jpeg;base64,${image.jpeg_base64}`} alt={`Product image ${index+1}`} className="size-16 rounded-md object-cover border"/><span className="flex-1 min-w-[100px] text-sm">Image {index+1}{image.url?" (existing)":" (upload)"}</span><div className="flex gap-1"><Button type="button" variant="outline" size="icon-sm" disabled={processing||busy||index===0} aria-label={`Move image ${index+1} up`} onClick={()=>reorder(index,-1)}><ArrowUp/></Button><Button type="button" variant="outline" size="icon-sm" disabled={processing||busy||index===images.length-1} aria-label={`Move image ${index+1} down`} onClick={()=>reorder(index,1)}><ArrowDown/></Button><Button type="button" variant="outline" size="icon-sm" disabled={processing||busy} aria-label={`Remove image ${index+1}`} onClick={()=>setImages(previous=>previous.filter((_,i)=>i!==index))}><Trash2/></Button></div></div>)}</div>
+    </Field><ErrorNote message={error||mutationError}/><DialogFooter><Button type="button" variant="outline" disabled={busy||processing} onClick={()=>onOpenChange(false)}>Cancel</Button><Button type="submit" disabled={busy||processing||!name.trim()||(!originExempt&&!origin.trim())||!images.length||images.length>catalogMaxImages}><Save/> {product?"Save changes":"Add product"}</Button></DialogFooter></form></DialogContent></Dialog>;
+}
+function CatalogSettings({path}: {path:string}) {
   const [cursor,setCursor]=useState("");const r=useResource<Catalog>(`${path}/business/catalog?limit=25${cursor?`&after=${encodeURIComponent(cursor)}`:""}`);const c=useResource<Collections>(`${path}/business/collections`);
-  return <><Panel title="Catalog" detail="View products synchronized from this WhatsApp Business account." actions={<Button variant="ghost" size="icon-sm" aria-label="Reload catalog" onClick={r.reload}><RefreshCw/></Button>}><div className="rounded-md border bg-muted/40 p-3 text-sm flex flex-col gap-1"><strong>Manage products in WhatsApp Business</strong><span className="muted">The linked-device connection supports catalog lookup. Product and collection editing requires the WhatsApp Business app. Refresh here after making changes.</span></div><ErrorNote message={r.error} onRetry={r.reload}/>{r.loading?<Loading/>:r.data?.products.length?<div className="record-list">{r.data.products.map(p=><ProductRow key={p.id} product={p}/>)}</div>:r.data?<Empty title="No catalog products"/>:null}<div className="flex gap-2">{cursor&&<Button variant="outline" size="sm" onClick={()=>setCursor("")}>First page</Button>}{r.data?.after_cursor&&<Button variant="outline" size="sm" onClick={()=>setCursor(r.data!.after_cursor!)}>Next page <ArrowRight/></Button>}</div></Panel><Panel title="Collections" actions={<Button variant="ghost" size="icon-sm" aria-label="Reload collections" onClick={c.reload}><RefreshCw/></Button>}><ErrorNote message={c.error} onRetry={c.reload}/>{c.loading?<Loading/>:c.data?.collections.length?c.data.collections.map(item=><details key={item.id} className="record-details"><summary>{item.name || item.id} <span className="muted">{item.products?.length||0}{item.items_may_be_truncated?"+":""} products</span></summary><div className="record-list">{item.products?.map(p=><ProductRow key={p.id} product={p}/>)}</div>{item.review_status&&<p className="muted">{item.review_status}</p>}</details>):c.data?<Empty title="No collections"/>:null}</Panel></>;
+  const mutation=useMutation(()=>{r.reload();c.reload();});const canWrite=r.data?.product_writes_supported!==false;const [dialog,setDialog]=useState<{product?:Product}|null>(null);
+  const [access,setAccess]=useState(""),[accessError,setAccessError]=useState(""),[accessBusy,setAccessBusy]=useState(false);
+  async function checkAccess(){
+    if(accessBusy)return;setAccessBusy(true);setAccess("");setAccessError("");
+    try{const result=await request<{authorized:boolean}>(`${path}/business/catalog/authorization`);if(result.authorized===true)setAccess("Owner authorization confirmed. WhatsApp still has to approve individual catalog changes.");else setAccessError("WhatsApp did not confirm catalog owner authorization.");}
+    catch(e){setAccessError((e as Error).message);}finally{setAccessBusy(false);}
+  }
+  function edit(product?:Product){mutation.reset();setDialog({product});}
+  async function save(body:object){const target=dialog?.product?`${path}/business/catalog/products/${encodeURIComponent(dialog.product.id)}/update`:`${path}/business/catalog/products`;const saved=await mutation.run(target,body,dialog?.product?"Product updated":"Product created");if(saved&&!dialog?.product)setCursor("");return saved;}
+  function remove(product:Product){if(confirm(`Delete ${product.name||product.id} from this WhatsApp Business catalog?`))void mutation.run(`${path}/business/catalog/products/${encodeURIComponent(product.id)}/delete`,{},"Product deleted");}
+  return <><Panel title="Catalog" detail="Manage products in this WhatsApp Business account." actions={<div className="flex gap-2"><Button variant="ghost" size="icon-sm" aria-label="Reload catalog" disabled={r.loading||mutation.busy} onClick={r.reload}><RefreshCw/></Button>{canWrite&&<Button size="sm" disabled={mutation.busy} onClick={()=>edit()}><Plus/> Add product</Button>}</div>}><ErrorNote message={r.error} onRetry={r.reload}/><ErrorNote message={!dialog?mutation.error:null}/><div className="flex flex-col gap-2"><Button type="button" size="sm" variant="outline" className="self-start" disabled={accessBusy||mutation.busy} onClick={()=>void checkAccess()}><Shield/> {accessBusy?"Checking…":"Check management access"}</Button>{access&&<p className="field-note" role="status">{access}</p>}<ErrorNote message={accessError}/></div>{!canWrite&&<p className="field-note">Product editing is unavailable through this account connection.</p>}{r.error&&<p className="field-note">WhatsApp did not return the catalog. You can try creating a product; existing products require a successful read before editing.</p>}{r.loading?<Loading/>:r.data?.products.length?<div className="record-list">{r.data.products.map(p=><ProductRow key={p.id} product={p} busy={mutation.busy} onEdit={canWrite?edit:undefined} onDelete={canWrite?remove:undefined}/>)}</div>:r.data?<Empty title="No catalog products"/>:null}<div className="flex gap-2">{cursor&&<Button variant="outline" size="sm" onClick={()=>setCursor("")}>First page</Button>}{r.data?.after_cursor&&<Button variant="outline" size="sm" onClick={()=>setCursor(r.data!.after_cursor!)}>Next page <ArrowRight/></Button>}</div></Panel>
+    <Panel title="Collections" detail="View collection contents; edit collection membership in WhatsApp Business." actions={<Button variant="ghost" size="icon-sm" aria-label="Reload collections" disabled={c.loading} onClick={c.reload}><RefreshCw/></Button>}><ErrorNote message={c.error} onRetry={c.reload}/>{c.loading?<Loading/>:c.data?.collections.length?c.data.collections.map(item=><details key={item.id} className="record-details"><summary>{item.name||item.id} <span className="muted">{item.products?.length||0}{item.items_may_be_truncated?"+":""} products</span></summary><div className="record-list">{item.products?.map(p=><ProductRow key={p.id} product={p}/>)}</div>{item.review_status&&<p className="muted">{item.review_status}</p>}</details>):c.data?<Empty title="No collections"/>:null}</Panel>
+    {dialog&&<CatalogProductDialog key={dialog.product?.id||"new"} product={dialog.product} open onOpenChange={open=>{if(!open)setDialog(null);}} save={save} busy={mutation.busy} mutationError={mutation.error}/>}
+  </>;
 }
 
 function editableLabel(label:LabelItem){return label.editable ?? (!!label.custom&&!label.immutable);}
