@@ -1,0 +1,15 @@
+/target/
+/data/
+/state/
+.env
+.env.*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.jsonl
+*.pem
+*.key
+.rustwa.lock
