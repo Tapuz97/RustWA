@@ -1,9 +1,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, RwLock};
@@ -72,7 +73,7 @@ pub struct TransportError {
 }
 
 impl TransportError {
-    fn new(kind: ErrorKind, message: &'static str) -> Self {
+    pub(crate) fn new(kind: ErrorKind, message: &'static str) -> Self {
         Self { kind, message }
     }
 }
@@ -111,7 +112,7 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_recipient(input: &str) -> Result<Jid> {
+pub(crate) fn parse_recipient(input: &str) -> Result<Jid> {
     let recipient = input.trim();
     let phone = recipient.strip_prefix('+').unwrap_or(recipient);
     let jid = if !phone.is_empty() && phone.len() <= 15 && phone.bytes().all(|c| c.is_ascii_digit())
@@ -141,6 +142,151 @@ fn normalize_message(mut message: Message) -> Option<Message> {
         message.sender = sender.to_non_ad_string();
     }
     Some(message)
+}
+
+/// A presentation identity for one unambiguous PN/LID pair learned by the
+/// linked-device SDK. The message journal retains its original addresses. This
+/// lets the view reconcile older history without a destructive journal rewrite
+/// and avoids guessing that equal user strings in different namespaces match.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ConversationAliases {
+    lid_to_pn: HashMap<String, String>,
+}
+
+impl ConversationAliases {
+    /// A single SDK backend snapshot includes historical mapping rows. An
+    /// address that has more than one counterpart must remain separate, even
+    /// when the newest row happens to identify one counterpart.
+    fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut lid_sets = HashMap::<String, HashSet<String>>::new();
+        let mut pn_sets = HashMap::<String, HashSet<String>>::new();
+        for (lid, pn) in pairs {
+            let valid_user = |user: &str| {
+                !user.is_empty() && user.len() <= 32 && user.bytes().all(|b| b.is_ascii_digit())
+            };
+            if !valid_user(&lid) || !valid_user(&pn) {
+                continue;
+            }
+            lid_sets.entry(lid.clone()).or_default().insert(pn.clone());
+            pn_sets.entry(pn).or_default().insert(lid);
+        }
+        let mut lid_to_pn = HashMap::new();
+        for (lid, numbers) in lid_sets {
+            if numbers.len() != 1 {
+                continue;
+            }
+            let Some(pn) = numbers.into_iter().next() else {
+                continue;
+            };
+            if pn_sets.get(&pn).is_some_and(|lids| lids.len() == 1) {
+                lid_to_pn.insert(format!("{lid}@lid"), format!("{pn}@s.whatsapp.net"));
+            }
+        }
+        Self { lid_to_pn }
+    }
+
+    fn canonical<'a>(&'a self, jid: &'a str) -> &'a str {
+        self.lid_to_pn.get(jid).map(String::as_str).unwrap_or(jid)
+    }
+
+    fn project(&self, mut message: Message) -> Message {
+        message.chat = self.canonical(&message.chat).to_owned();
+        message.sender = self.canonical(&message.sender).to_owned();
+        message
+    }
+
+    /// Merge duplicate SDK echoes only when canonical chat, sender, ID,
+    /// direction and payload match. Conflicting payloads retain both records.
+    fn messages<'a>(
+        &self,
+        messages: impl IntoIterator<Item = &'a Message>,
+        chat: Option<&str>,
+    ) -> Vec<Message> {
+        let canonical_chat = chat.map(|chat| self.canonical(chat));
+        let mut projected = HashMap::new();
+        for raw in messages {
+            if canonical_chat.is_some_and(|chat| chat != self.canonical(&raw.chat)) {
+                continue;
+            }
+            let message = self.project(raw.clone());
+            let key = (
+                message.chat.clone(),
+                message.id.clone(),
+                message.sender.clone(),
+                message.from_me,
+                message.text.clone(),
+            );
+            projected
+                .entry(key)
+                .and_modify(|existing: &mut Message| {
+                    // Receipt updates may arrive under either alias. Keep the
+                    // most advanced receipt and the earliest observed timestamp.
+                    if status_rank(&message.status) > status_rank(&existing.status) {
+                        existing.status.clone_from(&message.status);
+                    }
+                    existing.timestamp = existing.timestamp.min(message.timestamp);
+                })
+                .or_insert(message);
+        }
+        projected.into_values().collect()
+    }
+
+    fn chat_heads<'a>(&self, messages: impl IntoIterator<Item = &'a Message>) -> Vec<Message> {
+        let mut latest = HashMap::<&str, &Message>::new();
+        for message in messages {
+            latest
+                .entry(self.canonical(&message.chat))
+                .and_modify(|head| {
+                    let message_key =
+                        (message.timestamp, &message.id, status_rank(&message.status));
+                    let head_key = (head.timestamp, &head.id, status_rank(&head.status));
+                    if message_key > head_key {
+                        *head = message;
+                    }
+                })
+                .or_insert(message);
+        }
+        latest
+            .into_values()
+            .map(|message| self.project(message.clone()))
+            .collect()
+    }
+
+    async fn load(path: &Path) -> Self {
+        let Ok(bytes) = fs::read(path).await else {
+            return Self::default();
+        };
+        let Ok(pairs) = serde_json::from_slice::<Vec<(String, String)>>(&bytes) else {
+            return Self::default();
+        };
+        Self::from_pairs(pairs)
+    }
+
+    async fn persist(&self, path: &Path) -> Result<()> {
+        let pairs: Vec<_> = self
+            .lid_to_pn
+            .iter()
+            .filter_map(|(lid, pn)| {
+                Some((
+                    lid.strip_suffix("@lid")?,
+                    pn.strip_suffix("@s.whatsapp.net")?,
+                ))
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&pairs).map_err(|_| storage_error())?;
+        let temporary = path.with_extension("json.tmp");
+        fs::write(&temporary, bytes)
+            .await
+            .map_err(|_| storage_error())?;
+        fs::rename(&temporary, path)
+            .await
+            .map_err(|_| storage_error())
+    }
+}
+
+struct AliasCache {
+    aliases: ConversationAliases,
+    refreshed: Option<Instant>,
 }
 
 // Per-account append-only records hold synchronized message metadata independent
@@ -310,6 +456,7 @@ struct Session {
     directory: PathBuf,
     info: RwLock<SessionInfo>,
     journal: Mutex<Journal>,
+    aliases: Mutex<AliasCache>,
     running: Mutex<Option<Running>>,
     management: Mutex<()>,
 }
@@ -317,6 +464,7 @@ struct Session {
 impl Session {
     async fn open(id: String, directory: PathBuf) -> Result<Arc<Self>> {
         let journal = Journal::open(&directory.join("messages.jsonl")).await?;
+        let aliases = ConversationAliases::load(&directory.join("conversation-aliases.json")).await;
         Ok(Arc::new(Self {
             directory,
             info: RwLock::new(SessionInfo {
@@ -330,6 +478,10 @@ impl Session {
                 error: None,
             }),
             journal: Mutex::new(journal),
+            aliases: Mutex::new(AliasCache {
+                aliases,
+                refreshed: None,
+            }),
             running: Mutex::new(None),
             management: Mutex::new(()),
         }))
@@ -357,10 +509,48 @@ impl Session {
 
     async fn save(&self, message: Message) -> Result<()> {
         let result = self.journal.lock().await.write(message).await;
+        self.aliases.lock().await.refreshed = None;
         if result.is_err() {
             self.storage_failure().await;
         }
         result
+    }
+
+    /// Read SDK-persisted mapping rows in a single consistent store snapshot.
+    /// No contact-discovery network request is made and the journal is not
+    /// rewritten. The sidecar is useful for a paused session after restart.
+    async fn refresh_aliases(&self, client: &Client, force: bool) {
+        let mut cache = self.aliases.lock().await;
+        if !force
+            && cache
+                .refreshed
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        let backend = client.persistence_manager().backend();
+        let Ok(rows) = backend.get_all_lid_mappings().await else {
+            return;
+        };
+        let aliases = ConversationAliases::from_pairs(
+            rows.into_iter().map(|row| (row.lid, row.phone_number)),
+        );
+        if aliases != cache.aliases {
+            // Keep the current in-memory projection even if the auxiliary
+            // file cannot be stored; the SDK mapping table remains authoritative.
+            let _result = aliases
+                .persist(&self.directory.join("conversation-aliases.json"))
+                .await;
+            cache.aliases = aliases;
+        }
+        cache.refreshed = Some(Instant::now());
+    }
+
+    async fn conversation_aliases(&self) -> ConversationAliases {
+        if let Ok(client) = self.connected_client().await {
+            self.refresh_aliases(&client, false).await;
+        }
+        self.aliases.lock().await.aliases.clone()
     }
 
     async fn start(self: &Arc<Self>) -> Result<()> {
@@ -448,6 +638,7 @@ impl Session {
                 let session = connected_session.clone();
                 async move {
                     if let Some(session) = session.upgrade() {
+                        session.refresh_aliases(&client, true).await;
                         let mut info = session.info.write().await;
                         info.status = "connected".into();
                         info.account = client
@@ -606,6 +797,7 @@ impl Session {
                                 {
                                     session.storage_failure().await;
                                 }
+                                session.aliases.lock().await.refreshed = None;
                             }
                             _ => {}
                         }
@@ -661,20 +853,9 @@ pub struct TransportManager {
 impl TransportManager {
     pub async fn list_chat_heads(&self, id: &str) -> Result<Vec<Message>> {
         let session = self.session(id).await?;
+        let aliases = session.conversation_aliases().await;
         let journal = session.journal.lock().await;
-        let mut latest = HashMap::<&str, &Message>::new();
-        for message in journal.messages.values() {
-            latest
-                .entry(message.chat.as_str())
-                .and_modify(|head| {
-                    if (message.timestamp, &message.id) > (head.timestamp, &head.id) {
-                        *head = message;
-                    }
-                })
-                .or_insert(message);
-        }
-        let mut messages: Vec<Message> =
-            latest.values().map(|message| (**message).clone()).collect();
+        let mut messages = aliases.chat_heads(journal.messages.values());
         messages.sort_by(|left, right| {
             right
                 .timestamp
@@ -682,6 +863,68 @@ impl TransportManager {
                 .then_with(|| right.id.cmp(&left.id))
         });
         Ok(messages)
+    }
+
+    pub(crate) async fn canonical_chat(&self, id: &str, chat: &str) -> Result<Jid> {
+        let jid = parse_recipient(chat)?;
+        let session = self.session(id).await?;
+        let aliases = session.conversation_aliases().await;
+        parse_recipient(aliases.canonical(&jid.to_non_ad_string()))
+    }
+
+    pub(crate) async fn alternate_lid(&self, id: &str, chat: &str) -> Result<Option<Jid>> {
+        let jid = parse_recipient(chat)?;
+        let session = self.session(id).await?;
+        let aliases = session.conversation_aliases().await;
+        let text = jid.to_non_ad_string();
+        let canonical = aliases.canonical(&text);
+        aliases
+            .lid_to_pn
+            .iter()
+            .find_map(|(lid, pn)| (pn == canonical).then_some(lid))
+            .map(|lid| parse_recipient(lid))
+            .transpose()
+    }
+
+    /// Canonical display identifiers for a batch of SDK chat keys. Unsupported
+    /// namespaces such as system labels pass through unchanged.
+    pub(crate) async fn canonical_chat_values(
+        &self,
+        id: &str,
+        chats: &[String],
+    ) -> Result<Vec<String>> {
+        let session = self.session(id).await?;
+        let aliases = session.conversation_aliases().await;
+        Ok(chats
+            .iter()
+            .map(|chat| {
+                let normalized = parse_recipient(chat)
+                    .map(|jid| jid.to_non_ad_string())
+                    .unwrap_or_else(|_| chat.clone());
+                aliases.canonical(&normalized).to_owned()
+            })
+            .collect())
+    }
+
+    /// Keep exact wire-level chat indexes for app-state mutations. When a
+    /// conversation has already appeared under either alias, prefer its most
+    /// recently observed raw address; otherwise keep the supplied address.
+    pub(crate) async fn raw_chat_jid(&self, id: &str, chat: &str) -> Result<Jid> {
+        let requested = parse_recipient(chat)?;
+        let session = self.session(id).await?;
+        let aliases = session.conversation_aliases().await;
+        let requested_text = requested.to_non_ad_string();
+        let canonical = aliases.canonical(&requested_text);
+        let journal = session.journal.lock().await;
+        let latest = journal
+            .messages
+            .values()
+            .filter(|message| aliases.canonical(&message.chat) == canonical)
+            .max_by_key(|message| (message.timestamp, &message.id));
+        match latest {
+            Some(message) => parse_recipient(&message.chat),
+            None => Ok(requested),
+        }
     }
 
     pub async fn open(root: impl AsRef<Path>) -> Result<Self> {
@@ -743,6 +986,10 @@ impl TransportManager {
             .get(id)
             .cloned()
             .ok_or_else(|| TransportError::new(ErrorKind::NotFound, "WhatsApp session not found"))
+    }
+
+    pub(crate) async fn client_for(&self, id: &str) -> Result<Arc<Client>> {
+        self.session(id).await?.connected_client().await
     }
 
     pub async fn create_session(&self, id: &str) -> Result<SessionInfo> {
@@ -894,7 +1141,9 @@ impl TransportManager {
         // Return the accepted WhatsApp ID even if local persistence fails. A
         // client retry would risk a second send. The session exposes the error.
         let _result = session.save(message.clone()).await;
-        Ok(message)
+        session.refresh_aliases(&client, true).await;
+        let aliases = session.aliases.lock().await.aliases.clone();
+        Ok(aliases.project(message))
     }
 
     pub async fn list_messages(
@@ -908,13 +1157,9 @@ impl TransportManager {
             .transpose()?
             .map(|jid| jid.to_non_ad_string());
         let session = self.session(id).await?;
+        let aliases = session.conversation_aliases().await;
         let journal = session.journal.lock().await;
-        let mut messages: Vec<_> = journal
-            .messages
-            .values()
-            .filter(|message| chat.as_ref().is_none_or(|chat| *chat == message.chat))
-            .cloned()
-            .collect();
+        let mut messages = aliases.messages(journal.messages.values(), chat.as_deref());
         messages.sort_by(|left, right| {
             right
                 .timestamp
@@ -1011,5 +1256,161 @@ mod tests {
         assert_eq!(restored.text, "test 👋");
         drop(reopened);
         fs::remove_file(path).await.unwrap();
+    }
+
+    fn alias_example(
+        id: &str,
+        chat: &str,
+        sender: &str,
+        from_me: bool,
+        text: &str,
+        timestamp: u64,
+        status: &str,
+    ) -> Message {
+        Message {
+            id: id.into(),
+            session_id: "test".into(),
+            chat: chat.into(),
+            sender: sender.into(),
+            text: text.into(),
+            from_me,
+            timestamp,
+            status: status.into(),
+        }
+    }
+
+    #[test]
+    fn known_aliases_merge_conversations_and_deduplicate_echoes() {
+        let aliases = ConversationAliases::from_pairs([
+            ("9001".into(), "1001".into()),
+            ("9002".into(), "1002".into()),
+        ]);
+        let outgoing = alias_example(
+            "send",
+            "1001@s.whatsapp.net",
+            "1002@s.whatsapp.net",
+            true,
+            "sent",
+            10,
+            "sent",
+        );
+        let echo = alias_example("send", "9001@lid", "9002@lid", true, "sent", 10, "read");
+        let incoming = alias_example(
+            "receive", "9001@lid", "9001@lid", false, "reply", 12, "received",
+        );
+        let other = alias_example(
+            "receive",
+            "1002@s.whatsapp.net",
+            "1002@s.whatsapp.net",
+            false,
+            "other user",
+            13,
+            "received",
+        );
+        let group = alias_example(
+            "receive",
+            "1001@g.us",
+            "9001@lid",
+            false,
+            "group",
+            14,
+            "received",
+        );
+        let journal = [outgoing, echo, incoming, other, group];
+        let heads = aliases.chat_heads(journal.iter());
+        assert_eq!(heads.len(), 3);
+        let pn = aliases.messages(journal.iter(), Some("1001@s.whatsapp.net"));
+        let lid = aliases.messages(journal.iter(), Some("9001@lid"));
+        assert_eq!(pn.len(), 2);
+        assert_eq!(lid.len(), 2);
+        assert!(
+            pn.iter()
+                .all(|message| message.chat == "1001@s.whatsapp.net")
+        );
+        assert!(
+            lid.iter()
+                .all(|message| message.chat == "1001@s.whatsapp.net")
+        );
+        assert!(
+            pn.iter()
+                .any(|message| message.id == "send" && message.status == "read")
+        );
+        assert!(
+            lid.iter()
+                .any(|message| message.id == "receive" && message.text == "reply")
+        );
+        assert_eq!(aliases.messages(journal.iter(), Some("1001@g.us")).len(), 1);
+    }
+
+    #[test]
+    fn ambiguous_or_unrecognized_addresses_are_never_merged() {
+        let aliases = ConversationAliases::from_pairs([
+            ("9001".into(), "1001".into()),
+            ("9002".into(), "1001".into()),
+            ("9003".into(), "1003".into()),
+            ("9003".into(), "1004".into()),
+        ]);
+        assert_eq!(aliases.canonical("9001@lid"), "9001@lid");
+        assert_eq!(aliases.canonical("9002@lid"), "9002@lid");
+        assert_eq!(aliases.canonical("9003@lid"), "9003@lid");
+        assert_eq!(aliases.canonical("1001@g.us"), "1001@g.us");
+        assert_eq!(aliases.canonical("1001@lid"), "1001@lid");
+    }
+
+    #[tokio::test]
+    async fn raw_history_and_verified_aliases_survive_restart() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("rustwa-alias-test-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&directory).await.unwrap();
+        let journal_path = directory.join("messages.jsonl");
+        let alias_path = directory.join("conversation-aliases.json");
+        let mut journal = Journal::open(&journal_path).await.unwrap();
+        journal
+            .write(alias_example(
+                "send",
+                "1001@s.whatsapp.net",
+                "1002@s.whatsapp.net",
+                true,
+                "original",
+                10,
+                "sent",
+            ))
+            .await
+            .unwrap();
+        journal
+            .write(alias_example(
+                "receive", "9001@lid", "9001@lid", false, "reply", 12, "received",
+            ))
+            .await
+            .unwrap();
+        let aliases = ConversationAliases::from_pairs([("9001".into(), "1001".into())]);
+        aliases.persist(&alias_path).await.unwrap();
+        // The cache can be refreshed atomically without altering original records.
+        aliases.persist(&alias_path).await.unwrap();
+        drop(journal);
+        let aliases = ConversationAliases::load(&alias_path).await;
+        let restored = Journal::open(&journal_path).await.unwrap();
+        assert_eq!(restored.messages.len(), 2);
+        assert!(
+            restored
+                .messages
+                .contains_key(&("9001@lid".into(), "receive".into()))
+        );
+        let messages = aliases.messages(restored.messages.values(), Some("1001@s.whatsapp.net"));
+        assert_eq!(messages.len(), 2);
+        assert_eq!(aliases.chat_heads(restored.messages.values()).len(), 1);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.id == "receive" && message.text == "reply")
+        );
+        drop(restored);
+        fs::remove_file(journal_path).await.unwrap();
+        fs::remove_file(alias_path).await.unwrap();
+        fs::remove_dir(directory).await.unwrap();
     }
 }

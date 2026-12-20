@@ -25,3 +25,23 @@ jobs:
       - run: cargo +1.96.0 fmt --check
       - run: cargo +1.96.0 clippy --locked --all-targets -- -D warnings
       - run: cargo +1.96.0 test --locked
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run check
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      - run: git diff --exit-code -- web

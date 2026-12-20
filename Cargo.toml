@@ -1,11 +1,15 @@
 [package]
 name = "rustwa"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
+license = "MIT"
+description = "Self-hosted WhatsApp linked-device gateway with REST and MCP"
+repository = "https://github.com/Tapuz97/RustWA"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+base64 = "0.22"
 rmcp = { version = "3.16.0", default-features = false, features = ["macros", "server", "transport-io", "transport-streamable-http-server"] }
 schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }

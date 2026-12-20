@@ -13,3 +13,8 @@
 *.pem
 *.key
 .rustwa.lock
+.rustwa-settings.json
+/.rustwa-settings.json.*
+/frontend/node_modules/
+/frontend/dist/
+/.deploy/

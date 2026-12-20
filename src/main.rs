@@ -1,3 +1,8 @@
+mod account;
+mod admin_api;
+mod groups;
+mod operations;
+mod settings;
 mod transport;
 
 use std::{
@@ -40,6 +45,9 @@ const MAX_LIMIT: usize = 500;
 #[derive(Clone)]
 struct AppState {
     transport: TransportManager,
+    settings: settings::SettingsStore,
+    bind_address: String,
+    bind_overridden: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -55,6 +63,7 @@ struct Health {
 #[derive(Debug, Serialize, JsonSchema)]
 struct SessionView {
     id: String,
+    display_name: String,
     status: String,
     account: Option<String>,
     error: Option<String>,
@@ -75,6 +84,7 @@ impl From<SessionInfo> for SessionView {
             .as_ref()
             .map(|_| format!("/api/v1/sessions/{}/pair-code", info.id));
         Self {
+            display_name: info.id.clone(),
             id: info.id,
             status: info.status,
             account: info.account,
@@ -147,7 +157,133 @@ struct SessionMessageInput {
     text: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct SessionNameInput {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionAboutInput {
+    id: String,
+    about: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionPictureInput {
+    id: String,
+    jpeg_base64: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionPageInput {
+    id: String,
+    after: Option<String>,
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionBusinessInput {
+    id: String,
+    profile: account::BusinessProfileInput,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionContactInput {
+    id: String,
+    recipient: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionLabelCreate {
+    id: String,
+    label: operations::LabelCreate,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionLabelUpdate {
+    id: String,
+    label_id: String,
+    update: operations::LabelUpdate,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionLabelId {
+    id: String,
+    label_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionLabelAssign {
+    id: String,
+    label_id: String,
+    chat: String,
+    assigned: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionPrivacyInput {
+    id: String,
+    setting: operations::PrivacyInput,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionChatAction {
+    id: String,
+    chat: String,
+    action: operations::ChatActionInput,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionChatId {
+    id: String,
+    chat: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionGroupId {
+    id: String,
+    group: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionGroupCreate {
+    id: String,
+    group: groups::GroupCreateInput,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionGroupSubject {
+    id: String,
+    group: String,
+    subject: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionGroupDescription {
+    id: String,
+    group: String,
+    description: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionGroupParticipants {
+    id: String,
+    group: String,
+    action: groups::GroupParticipantAction,
+    participants: Vec<String>,
+}
+
 impl AppState {
+    async fn session_view(&self, info: SessionInfo) -> SessionView {
+        let mut view = SessionView::from(info);
+        let current = self.settings.snapshot().await;
+        if let Some(name) = current.session_names.get(&view.id) {
+            view.display_name.clone_from(name);
+        }
+        view
+    }
+
     async fn create_session(
         &self,
         input: CreateSessionInput,
@@ -159,7 +295,7 @@ impl AppState {
         } else {
             self.transport.create_session(&input.id).await?
         };
-        Ok(session.into())
+        Ok(self.session_view(session).await)
     }
 
     async fn health(&self, transport: &'static str) -> Health {
@@ -174,13 +310,20 @@ impl AppState {
     }
 
     async fn sessions(&self) -> Sessions {
+        let current = self.settings.snapshot().await;
         Sessions {
             sessions: self
                 .transport
                 .list_sessions()
                 .await
                 .into_iter()
-                .map(Into::into)
+                .map(|info| {
+                    let mut view = SessionView::from(info);
+                    if let Some(name) = current.session_names.get(&view.id) {
+                        view.display_name.clone_from(name);
+                    }
+                    view
+                })
                 .collect(),
         }
     }
@@ -214,38 +357,63 @@ impl AppState {
 }
 
 #[derive(Debug)]
-struct ApiError(TransportError);
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
 
 impl From<TransportError> for ApiError {
     fn from(value: TransportError) -> Self {
-        Self(value)
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let status = match self.0.kind {
+        let status = match value.kind {
             TransportErrorKind::NotFound => StatusCode::NOT_FOUND,
             TransportErrorKind::Conflict => StatusCode::CONFLICT,
             TransportErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
             TransportErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             TransportErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (
+        Self {
             status,
-            HttpJson(serde_json::json!({"error": self.0.to_string()})),
+            message: value.to_string(),
+        }
+    }
+}
+
+impl From<settings::SettingsError> for ApiError {
+    fn from(value: settings::SettingsError) -> Self {
+        let status = match value.kind {
+            settings::SettingsErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+            settings::SettingsErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self {
+            status,
+            message: value.to_string(),
+        }
+    }
+}
+
+impl ApiError {
+    fn into_mcp(self) -> ErrorData {
+        match self.status {
+            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST => {
+                ErrorData::invalid_params(self.message, None)
+            }
+            _ => ErrorData::internal_error(self.message, None),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            HttpJson(serde_json::json!({"error": self.message})),
         )
             .into_response()
     }
 }
 
 fn mcp_error(error: TransportError) -> ErrorData {
-    match error.kind {
-        TransportErrorKind::NotFound | TransportErrorKind::InvalidInput => {
-            ErrorData::invalid_params(error.to_string(), None)
-        }
-        _ => ErrorData::internal_error(error.to_string(), None),
-    }
+    ApiError::from(error).into_mcp()
 }
 
 async fn http_health(State(state): State<AppState>) -> HttpJson<Health> {
@@ -267,21 +435,33 @@ async fn http_get_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<HttpJson<SessionView>, ApiError> {
-    Ok(HttpJson(state.transport.get_status(&id).await?.into()))
+    Ok(HttpJson(
+        state
+            .session_view(state.transport.get_status(&id).await?)
+            .await,
+    ))
 }
 
 async fn http_reconnect(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<HttpJson<SessionView>, ApiError> {
-    Ok(HttpJson(state.transport.reconnect(&id).await?.into()))
+    Ok(HttpJson(
+        state
+            .session_view(state.transport.reconnect(&id).await?)
+            .await,
+    ))
 }
 
 async fn http_disconnect(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<HttpJson<SessionView>, ApiError> {
-    Ok(HttpJson(state.transport.disconnect(&id).await?.into()))
+    Ok(HttpJson(
+        state
+            .session_view(state.transport.disconnect(&id).await?)
+            .await,
+    ))
 }
 
 async fn http_qr(
@@ -406,12 +586,13 @@ impl RustWaServer {
         &self,
         Parameters(input): Parameters<SessionId>,
     ) -> Result<Json<SessionView>, ErrorData> {
-        self.state
+        let info = self
+            .state
             .transport
             .get_status(&input.id)
             .await
-            .map(|info| Json(info.into()))
-            .map_err(mcp_error)
+            .map_err(mcp_error)?;
+        Ok(Json(self.state.session_view(info).await))
     }
 
     #[tool(
@@ -421,12 +602,13 @@ impl RustWaServer {
         &self,
         Parameters(input): Parameters<SessionId>,
     ) -> Result<Json<SessionView>, ErrorData> {
-        self.state
+        let info = self
+            .state
             .transport
             .reconnect(&input.id)
             .await
-            .map(|info| Json(info.into()))
-            .map_err(mcp_error)
+            .map_err(mcp_error)?;
+        Ok(Json(self.state.session_view(info).await))
     }
 
     #[tool(
@@ -436,12 +618,13 @@ impl RustWaServer {
         &self,
         Parameters(input): Parameters<SessionId>,
     ) -> Result<Json<SessionView>, ErrorData> {
-        self.state
+        let info = self
+            .state
             .transport
             .disconnect(&input.id)
             .await
-            .map(|info| Json(info.into()))
-            .map_err(mcp_error)
+            .map_err(mcp_error)?;
+        Ok(Json(self.state.session_view(info).await))
     }
 
     #[tool(
@@ -482,6 +665,452 @@ impl RustWaServer {
         self.state
             .transport
             .send_text(&input.id, &input.recipient, &input.text)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Read deployment metadata and the effective RustWA bind address and MCP endpoint."
+    )]
+    async fn get_settings(&self) -> Json<admin_api::SettingsView> {
+        Json(self.state.settings_view().await)
+    }
+
+    #[tool(
+        description = "Update the RustWA instance name and advertised browser URL. The host network binding is managed by deployment configuration."
+    )]
+    async fn update_settings(
+        &self,
+        Parameters(input): Parameters<settings::UpdateSettings>,
+    ) -> Result<Json<admin_api::SettingsView>, ErrorData> {
+        self.state
+            .update_settings(input)
+            .await
+            .map(Json)
+            .map_err(ApiError::into_mcp)
+    }
+
+    #[tool(
+        description = "Rename the local display name of a linked account while preserving its stable session ID and chat history."
+    )]
+    async fn rename_session(
+        &self,
+        Parameters(input): Parameters<SessionNameInput>,
+    ) -> Result<Json<SessionView>, ErrorData> {
+        self.state
+            .rename(&input.id, &input.name)
+            .await
+            .map(Json)
+            .map_err(ApiError::into_mcp)
+    }
+
+    #[tool(
+        description = "Read the linked WhatsApp account's own display name, About, and profile picture information."
+    )]
+    async fn get_profile(
+        &self,
+        Parameters(input): Parameters<SessionId>,
+    ) -> Result<Json<account::AccountProfile>, ErrorData> {
+        account::get_profile(&self.state.transport, &input.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Change the linked WhatsApp account's display name with the owner's authorization."
+    )]
+    async fn set_profile_name(
+        &self,
+        Parameters(input): Parameters<SessionNameInput>,
+    ) -> Result<Json<account::OperationResult>, ErrorData> {
+        account::set_profile_name(&self.state.transport, &input.id, &input.name)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Change or clear the account's WhatsApp About text. Use null to clear, with the owner's authorization."
+    )]
+    async fn set_profile_about(
+        &self,
+        Parameters(input): Parameters<SessionAboutInput>,
+    ) -> Result<Json<account::OperationResult>, ErrorData> {
+        account::set_profile_about(&self.state.transport, &input.id, input.about.as_deref())
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Set the account's WhatsApp profile picture using a base64 JPEG of at most 5 MiB, with the owner's authorization."
+    )]
+    async fn set_profile_picture(
+        &self,
+        Parameters(input): Parameters<SessionPictureInput>,
+    ) -> Result<Json<account::OperationResult>, ErrorData> {
+        let data = admin_api::PictureInput {
+            jpeg_base64: input.jpeg_base64,
+        }
+        .decode()
+        .map_err(mcp_error)?;
+        account::set_profile_picture(&self.state.transport, &input.id, data)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Remove the linked WhatsApp account's profile picture with the owner's authorization."
+    )]
+    async fn remove_profile_picture(
+        &self,
+        Parameters(input): Parameters<SessionId>,
+    ) -> Result<Json<account::OperationResult>, ErrorData> {
+        account::remove_profile_picture(&self.state.transport, &input.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(description = "List participating WhatsApp groups for a connected account.")]
+    async fn list_groups(
+        &self,
+        Parameters(input): Parameters<SessionId>,
+    ) -> Result<Json<account::GroupList>, ErrorData> {
+        account::list_groups(&self.state.transport, &input.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(description = "Read a WhatsApp group's current metadata and participant roles.")]
+    async fn get_group(
+        &self,
+        Parameters(input): Parameters<SessionGroupId>,
+    ) -> Result<Json<groups::GroupDetails>, ErrorData> {
+        groups::get_group(&self.state.transport, &input.id, &input.group)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Create a real WhatsApp group with the selected subject and participants. Requires account-owner authorization."
+    )]
+    async fn create_group(
+        &self,
+        Parameters(input): Parameters<SessionGroupCreate>,
+    ) -> Result<Json<groups::GroupDetails>, ErrorData> {
+        groups::create_group(&self.state.transport, &input.id, input.group)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Change a WhatsApp group's subject with the account owner's authorization."
+    )]
+    async fn set_group_subject(
+        &self,
+        Parameters(input): Parameters<SessionGroupSubject>,
+    ) -> Result<Json<groups::GroupOperation>, ErrorData> {
+        groups::set_group_subject(
+            &self.state.transport,
+            &input.id,
+            &input.group,
+            &input.subject,
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Set or clear a WhatsApp group's description with the account owner's authorization."
+    )]
+    async fn set_group_description(
+        &self,
+        Parameters(input): Parameters<SessionGroupDescription>,
+    ) -> Result<Json<groups::GroupOperation>, ErrorData> {
+        groups::set_group_description(
+            &self.state.transport,
+            &input.id,
+            &input.group,
+            input.description.as_deref(),
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Add, remove, promote or demote specified WhatsApp group participants. Confirm the action and participants with the account owner."
+    )]
+    async fn change_group_participants(
+        &self,
+        Parameters(input): Parameters<SessionGroupParticipants>,
+    ) -> Result<Json<groups::GroupParticipantChanges>, ErrorData> {
+        groups::change_group_participants(
+            &self.state.transport,
+            &input.id,
+            &input.group,
+            input.action,
+            input.participants,
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Leave a WhatsApp group. This changes group membership and requires explicit account-owner authorization."
+    )]
+    async fn leave_group(
+        &self,
+        Parameters(input): Parameters<SessionGroupId>,
+    ) -> Result<Json<groups::GroupOperation>, ErrorData> {
+        groups::leave_group(&self.state.transport, &input.id, &input.group)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Read a WhatsApp group's invitation link if the account has permission. Treat the invitation link as private."
+    )]
+    async fn get_group_invite(
+        &self,
+        Parameters(input): Parameters<SessionGroupId>,
+    ) -> Result<Json<groups::GroupInvite>, ErrorData> {
+        groups::get_group_invite(&self.state.transport, &input.id, &input.group, false)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Reset a group's invitation link with explicit account-owner authorization. This invalidates the old invitation link."
+    )]
+    async fn reset_group_invite(
+        &self,
+        Parameters(input): Parameters<SessionGroupId>,
+    ) -> Result<Json<groups::GroupInvite>, ErrorData> {
+        groups::get_group_invite(&self.state.transport, &input.id, &input.group, true)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "List the account's WhatsApp Business catalog products with optional pagination."
+    )]
+    async fn list_catalog(
+        &self,
+        Parameters(input): Parameters<SessionPageInput>,
+    ) -> Result<Json<account::CatalogPage>, ErrorData> {
+        account::list_catalog(
+            &self.state.transport,
+            &input.id,
+            input.after.as_deref(),
+            input.limit,
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "List the account's WhatsApp Business collections with optional pagination."
+    )]
+    async fn list_collections(
+        &self,
+        Parameters(input): Parameters<SessionPageInput>,
+    ) -> Result<Json<account::CollectionsPage>, ErrorData> {
+        account::list_collections(
+            &self.state.transport,
+            &input.id,
+            input.after.as_deref(),
+            input.limit,
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+    }
+
+    #[tool(description = "Read the account's WhatsApp Business profile and opening hours.")]
+    async fn get_business_profile(
+        &self,
+        Parameters(input): Parameters<SessionId>,
+    ) -> Result<Json<account::BusinessProfileView>, ErrorData> {
+        account::get_business_profile(&self.state.transport, &input.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Update selected WhatsApp Business profile fields with the account owner's authorization. Omitted fields are preserved."
+    )]
+    async fn update_business_profile(
+        &self,
+        Parameters(input): Parameters<SessionBusinessInput>,
+    ) -> Result<Json<account::OperationResult>, ErrorData> {
+        account::update_business_profile(&self.state.transport, &input.id, input.profile)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "List direct-contact addresses from the account's recorded chats. Results are limited to the recorded chat history."
+    )]
+    async fn list_contacts(
+        &self,
+        Parameters(input): Parameters<SessionId>,
+    ) -> Result<Json<account::KnownContacts>, ErrorData> {
+        account::list_known_contacts(&self.state.transport, &input.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Look up an international phone number or direct WhatsApp address using the selected connected account."
+    )]
+    async fn lookup_contact(
+        &self,
+        Parameters(input): Parameters<SessionContactInput>,
+    ) -> Result<Json<account::ContactView>, ErrorData> {
+        account::lookup_contact(&self.state.transport, &input.id, &input.recipient)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Read synchronized Business labels and custom chat lists, including label membership and synchronization status."
+    )]
+    async fn list_labels(
+        &self,
+        Parameters(input): Parameters<SessionId>,
+    ) -> Result<Json<account::LabelsView>, ErrorData> {
+        account::list_labels(&self.state.transport, &input.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Create a Business label or custom WhatsApp chat list with the account owner's authorization."
+    )]
+    async fn create_label(
+        &self,
+        Parameters(input): Parameters<SessionLabelCreate>,
+    ) -> Result<Json<operations::LabelMutation>, ErrorData> {
+        operations::create_label(&self.state.transport, &input.id, input.label)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Edit the name or color of an editable WhatsApp label/list with the account owner's authorization."
+    )]
+    async fn update_label(
+        &self,
+        Parameters(input): Parameters<SessionLabelUpdate>,
+    ) -> Result<Json<operations::LabelMutation>, ErrorData> {
+        operations::update_label(
+            &self.state.transport,
+            &input.id,
+            &input.label_id,
+            input.update,
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Remove an editable WhatsApp label/list with the account owner's explicit authorization."
+    )]
+    async fn delete_label(
+        &self,
+        Parameters(input): Parameters<SessionLabelId>,
+    ) -> Result<Json<operations::LabelMutation>, ErrorData> {
+        operations::delete_label(&self.state.transport, &input.id, &input.label_id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Assign or unassign a WhatsApp chat to an editable Business label or custom list."
+    )]
+    async fn assign_label(
+        &self,
+        Parameters(input): Parameters<SessionLabelAssign>,
+    ) -> Result<Json<operations::LabelMutation>, ErrorData> {
+        operations::assign_label(
+            &self.state.transport,
+            &input.id,
+            &input.label_id,
+            &input.chat,
+            input.assigned,
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+    }
+
+    #[tool(description = "Read the WhatsApp account's privacy settings and their current values.")]
+    async fn get_privacy(
+        &self,
+        Parameters(input): Parameters<SessionId>,
+    ) -> Result<Json<operations::PrivacyView>, ErrorData> {
+        operations::get_privacy(&self.state.transport, &input.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Change a validated WhatsApp privacy setting with the account owner's authorization."
+    )]
+    async fn set_privacy(
+        &self,
+        Parameters(input): Parameters<SessionPrivacyInput>,
+    ) -> Result<Json<operations::OperationResult>, ErrorData> {
+        operations::set_privacy(&self.state.transport, &input.id, input.setting)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Apply a WhatsApp chat action: archive, unarchive, pin, unpin, mute, unmute, mark read or unread."
+    )]
+    async fn chat_action(
+        &self,
+        Parameters(input): Parameters<SessionChatAction>,
+    ) -> Result<Json<operations::OperationResult>, ErrorData> {
+        operations::chat_action(&self.state.transport, &input.id, &input.chat, input.action)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Get a WhatsApp contact or group avatar URL where the account has permission to view it. Availability depends on the recipient's profile privacy settings."
+    )]
+    async fn get_chat_avatar(
+        &self,
+        Parameters(input): Parameters<SessionChatId>,
+    ) -> Result<Json<account::ChatAvatar>, ErrorData> {
+        account::get_chat_avatar(&self.state.transport, &input.id, &input.chat)
             .await
             .map(Json)
             .map_err(mcp_error)
@@ -584,6 +1213,7 @@ fn http_router(state: AppState) -> Router {
             get(http_messages).post(http_send_message),
         )
         .route_service("/mcp", mcp)
+        .merge(admin_api::router())
         .with_state(state)
         .layer(middleware::from_fn(http_guard))
 }
@@ -616,7 +1246,7 @@ fn lock_data_directory(path: &FsPath) -> Result<File, Box<dyn std::error::Error>
 }
 
 async fn serve_http(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
-    let address = env::var("RUSTWA_HTTP_ADDRESS").unwrap_or_else(|_| HTTP_ADDRESS.to_string());
+    let address = state.bind_address.clone();
     let listener = tokio::net::TcpListener::bind(&address).await?;
     eprintln!("RustWA REST, MCP and dashboard listening on http://{address}");
     axum::serve(listener, http_router(state)).await?;
@@ -627,8 +1257,17 @@ async fn serve_http(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data = data_directory();
     let _data_lock = lock_data_directory(&data)?;
+    let settings = settings::SettingsStore::open(&data).await?;
+    let configured = settings.snapshot().await.preferred_bind_address;
+    let override_address = env::var("RUSTWA_HTTP_ADDRESS").ok();
+    let bind_overridden = override_address.is_some();
     let state = AppState {
         transport: TransportManager::open(&data).await?,
+        settings,
+        bind_address: override_address
+            .or(configured)
+            .unwrap_or_else(|| HTTP_ADDRESS.to_string()),
+        bind_overridden,
     };
     let mut args = env::args().skip(1);
     match (args.next().as_deref(), args.next()) {
@@ -667,7 +1306,16 @@ mod tests {
                 .as_nanos()
         ));
         let transport = TransportManager::open(&directory).await.unwrap();
-        (http_router(AppState { transport }), directory)
+        let settings = settings::SettingsStore::open(&directory).await.unwrap();
+        (
+            http_router(AppState {
+                transport,
+                settings,
+                bind_address: HTTP_ADDRESS.to_string(),
+                bind_overridden: false,
+            }),
+            directory,
+        )
     }
 
     fn mcp_request(host: &str, origin: Option<&str>, message: Value) -> Request<Body> {
@@ -693,6 +1341,7 @@ mod tests {
         for (path, tool) in [
             ("/api/v1/health", "health"),
             ("/api/v1/sessions", "list_sessions"),
+            ("/api/v1/settings", "get_settings"),
         ] {
             let rest = router
                 .clone()
@@ -711,6 +1360,70 @@ mod tests {
             );
         }
         drop(router);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_changes_are_shared_and_persisted() {
+        let (router, directory) = test_router().await;
+        let rest = router.clone().oneshot(
+            Request::post("/api/v1/settings")
+                .header("host", HTTP_ADDRESS)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"instance_name":"Office gateway","public_url":"https://gateway.example.com/rustwa/"}"#))
+                .unwrap(),
+        ).await.unwrap();
+        let rest = decode(rest).await;
+        assert_eq!(rest["instance_name"], "Office gateway");
+        assert_eq!(rest["bind_address"], HTTP_ADDRESS);
+        let mcp = router.clone().oneshot(mcp_request(HTTP_ADDRESS, None, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_settings","arguments":{}}}))).await.unwrap();
+        assert_eq!(decode(mcp).await["result"]["structuredContent"], rest);
+        let reopened = settings::SettingsStore::open(&directory).await.unwrap();
+        assert_eq!(reopened.snapshot().await.instance_name, "Office gateway");
+        drop(reopened);
+        drop(router);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_routes_reject_unknown_sessions_without_network_calls() {
+        let (router, directory) = test_router().await;
+        for path in [
+            "profile",
+            "groups",
+            "business/catalog",
+            "business/profile",
+            "labels",
+            "privacy",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get(format!("/api/v1/sessions/missing/{path}"))
+                        .header("host", HTTP_ADDRESS)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/sessions/missing/rename")
+                    .header("host", HTTP_ADDRESS)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"Ghost account"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        drop(router);
+        let reopened = settings::SettingsStore::open(&directory).await.unwrap();
+        assert!(reopened.snapshot().await.session_names.is_empty());
+        drop(reopened);
         fs::remove_dir_all(directory).unwrap();
     }
 

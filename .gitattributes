@@ -1,1 +1,4 @@
 * text=auto eol=lf
+web/app.js linguist-generated=true whitespace=-blank-at-eol
+web/app.css linguist-generated=true
+web/index.html linguist-generated=true

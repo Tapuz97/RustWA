@@ -1,129 +1,15 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
-  <title>RustWA — WhatsApp gateway</title>
-  <link rel="stylesheet" href="/app.css">
-</head>
-<body>
-  <svg xmlns="http://www.w3.org/2000/svg" class="icon-library" aria-hidden="true">
-    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
-    <symbol id="i-device" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="3"/><path d="M10 17h4"/></symbol>
-    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.5a8 8 0 0 1-8 8c-1.2 0-2.4-.3-3.5-.8L4 20l1.3-4.4a8 8 0 1 1 14.7-4.1Z"/><path d="M8.5 11.5h7M8.5 14.5h4.5"/></symbol>
-    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></symbol>
-    <symbol id="i-api" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-15-2 18"/></symbol>
-    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="5.8"/><path d="m15 15 5 5"/></symbol>
-    <symbol id="i-send" viewBox="0 0 24 24"><path d="m3 4 18 8-18 8 4-8-4-8Zm4 8h14"/></symbol>
-    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
-    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
-    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></symbol>
-    <symbol id="i-link" viewBox="0 0 24 24"><path d="m9.5 14.5 5-5M8 16l-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1" transform="translate(1 0) scale(.92)"/></symbol>
-    <symbol id="i-disconnect" viewBox="0 0 24 24"><path d="M12 3v9M7.4 6.7a8 8 0 1 0 9.2 0"/></symbol>
-    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
-    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5L19 7"/></symbol>
-  </svg>
-
-  <header class="topbar">
-    <a class="brand" href="/" aria-label="RustWA home">
-      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 40 40"><path d="M10 9h13a7 7 0 0 1 0 14h-3l8 8h-8l-7-8h-1v8H7V9Zm2 5v4h11a2 2 0 0 0 0-4Z" fill="currentColor"/><path d="M30 7v6m-3-3h6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>
-      <span class="brand-text">Rust<span>WA</span><small>Messaging gateway</small></span>
-    </a>
-    <div class="header-tools">
-      <div id="health" class="health" role="status"><span class="status-dot"></span><span>Connecting</span></div>
-      <button id="refresh" class="button icon-button" title="Refresh" aria-label="Refresh"><svg class="icon"><use href="#i-refresh"/></svg></button>
-      <button id="open-api" class="button secondary"><svg class="icon"><use href="#i-api"/></svg><span>API &amp; MCP</span></button>
-    </div>
-  </header>
-
-  <nav class="mobile-tabs" aria-label="Workspace panels">
-    <button type="button" data-panel="devices" aria-selected="true"><svg class="icon"><use href="#i-device"/></svg> Devices</button>
-    <button type="button" data-panel="chats" aria-selected="false"><svg class="icon"><use href="#i-chat"/></svg> Chats</button>
-    <button type="button" data-panel="conversation" aria-selected="false"><svg class="icon"><use href="#i-send"/></svg> Messages</button>
-  </nav>
-
-  <main class="workspace" data-panel="devices">
-    <aside class="device-pane pane" aria-label="Linked devices">
-      <div class="pane-heading">
-        <div><h1>Devices</h1><div class="subheading" id="session-count">0 linked accounts</div></div>
-        <button id="add-session" class="button primary square" title="Add device" aria-label="Add device"><svg class="icon"><use href="#i-plus"/></svg></button>
-      </div>
-      <div id="devices" class="devices-list" aria-live="polite"></div>
-      <div id="device-actions" class="device-actions" hidden>
-        <button type="button" id="pair-session" class="button secondary full"><svg class="icon"><use href="#i-link"/></svg><span>Pair device</span></button>
-        <button type="button" id="reconnect-session" class="button secondary full"><svg class="icon"><use href="#i-refresh"/></svg><span>Reconnect</span></button>
-        <button type="button" id="disconnect-session" class="button secondary full"><svg class="icon"><use href="#i-disconnect"/></svg><span>Disconnect</span></button>
-      </div>
-      <div class="pane-footer"><svg class="icon"><use href="#i-lock"/></svg><span>Manage only accounts you own or administer.</span></div>
-    </aside>
-
-    <section class="chat-pane pane" aria-label="Conversations">
-      <div class="pane-heading">
-        <div><h2>Conversations</h2><div class="subheading" id="chat-context">Select a device</div></div>
-        <button id="new-chat" class="button icon-button" title="New conversation" aria-label="New conversation" disabled><svg class="icon"><use href="#i-plus"/></svg></button>
-      </div>
-      <label class="searchbox"><svg class="icon"><use href="#i-search"/></svg><input type="search" id="chat-search" placeholder="Search conversations" aria-label="Search conversations" disabled></label>
-      <div id="chats" class="chats-list" aria-live="polite"></div>
-    </section>
-
-    <section class="conversation-pane pane" aria-label="Messages">
-      <div id="thread-header" class="thread-header" hidden>
-        <div id="thread-avatar" class="avatar large" aria-hidden="true"></div>
-        <div class="thread-heading"><h2 id="thread-title"></h2><p id="thread-id"></p></div>
-        <button id="copy-recipient" class="button icon-button" title="Copy recipient" aria-label="Copy recipient"><svg class="icon"><use href="#i-copy"/></svg></button>
-      </div>
-      <div id="conversation-empty" class="conversation-empty">
-        <div class="empty-art"><svg class="icon"><use href="#i-chat"/></svg></div>
-        <h2>Your messages, on your server.</h2>
-        <p>Link a WhatsApp device, then choose a conversation or start a new one.</p>
-        <button id="empty-add" class="button primary"><svg class="icon"><use href="#i-plus"/></svg> Link a device</button>
-      </div>
-      <div id="messages" class="message-list" role="log" aria-live="polite" hidden></div>
-      <form id="composer" class="composer" hidden>
-        <span id="compose-status" class="compose-status" role="status"></span>
-        <div class="compose-row">
-          <textarea id="message-text" name="message" rows="1" placeholder="Write a message…" aria-label="Message text" maxlength="65536" required></textarea>
-          <button id="send-message" class="button primary send" type="submit" title="Send message" aria-label="Send message"><svg class="icon"><use href="#i-send"/></svg></button>
-        </div>
-        <div class="composer-hint">Enter to send · Shift + Enter for a new line</div>
-      </form>
-    </section>
-  </main>
-
-  <dialog id="pair-dialog" class="dialog">
-    <div class="dialog-header"><div><h2>Link a device</h2><p id="pair-subheading">Add your WhatsApp account to RustWA.</p></div><button class="button icon-button close-dialog" aria-label="Close pairing dialog"><svg class="icon"><use href="#i-close"/></svg></button></div>
-    <form id="session-form" class="form-stack">
-      <label for="session-name">Session ID</label><input id="session-name" name="name" placeholder="business-account" maxlength="64" pattern="[A-Za-z0-9_\-]+" title="Use letters, numbers, dashes and underscores." required><small>Use a unique name with letters, numbers, dashes or underscores.</small>
-      <fieldset class="pair-options"><legend>Linking method</legend><label class="pair-option"><input type="radio" name="pair-method" id="pair-method-qr" value="qr" checked><span><strong>QR code</strong><small>Scan the code from your phone.</small></span></label><label class="pair-option"><input type="radio" name="pair-method" id="pair-method-phone" value="phone"><span><strong>Phone number</strong><small>Enter a short pairing code in WhatsApp.</small></span></label></fieldset>
-      <div id="pair-phone-field" class="form-stack" hidden><label for="pair-phone">WhatsApp phone number</label><input id="pair-phone" name="phone" type="tel" placeholder="+1 555 123 4567" autocomplete="off" maxlength="24"><small>Include the country code.</small></div>
-      <button id="create-session" class="button primary" type="submit">Create and link <svg class="icon"><use href="#i-chevron"/></svg></button>
-    </form>
-    <div id="pair-content" class="pair-content" hidden>
-      <div id="pair-status" class="pair-status" role="status"></div>
-      <div class="qr-frame" id="qr-frame" hidden><img id="pair-qr" alt="WhatsApp device pairing QR code"></div>
-      <div id="pair-code-frame" class="pair-code-frame" hidden><span id="pair-code" class="pair-code" aria-label="WhatsApp pairing code"></span><small id="pair-code-expiry"></small></div>
-      <ol class="pair-instructions" id="qr-instructions"><li>Open WhatsApp on your phone.</li><li>Open <strong>Linked devices</strong> from Settings or the menu.</li><li>Choose <strong>Link a device</strong> and scan the code.</li></ol>
-      <ol class="pair-instructions" id="phone-instructions" hidden><li>Open WhatsApp on your phone.</li><li>Open <strong>Linked devices</strong> from Settings or the menu.</li><li>Choose <strong>Link a device</strong>, then <strong>Link with phone number instead</strong>.</li><li>Enter the pairing code shown above.</li></ol>
-      <button type="button" id="pair-done" class="button primary full" hidden>Done</button>
-    </div>
-    <p id="pair-error" class="form-error" role="alert" hidden></p>
-  </dialog>
-
-  <dialog id="chat-dialog" class="dialog small-dialog">
-    <div class="dialog-header"><div><h2>New conversation</h2><p>Enter the recipient's international phone number or chat JID.</p></div><button class="button icon-button close-dialog" aria-label="Close new conversation dialog"><svg class="icon"><use href="#i-close"/></svg></button></div>
-    <form id="chat-form" class="form-stack"><label for="recipient">Recipient</label><input id="recipient" name="recipient" placeholder="+1 555 123 4567" required maxlength="128"><button class="button primary" type="submit">Open conversation <svg class="icon"><use href="#i-chevron"/></svg></button></form>
-    <p id="chat-error" class="form-error" role="alert" hidden></p>
-  </dialog>
-
-  <dialog id="api-dialog" class="dialog api-dialog">
-    <div class="dialog-header"><div><h2>API &amp; MCP</h2><p>Connect your own application or an MCP-compatible agent.</p></div><button class="button icon-button close-dialog" aria-label="Close API reference"><svg class="icon"><use href="#i-close"/></svg></button></div>
-    <section class="api-section"><h3>REST API</h3><div id="api-endpoints" class="route-table"></div></section>
-    <section class="api-section"><h3>Streamable HTTP MCP</h3><div class="codebox"><code id="mcp-url"></code><button type="button" id="copy-mcp-url" class="button icon-button" title="Copy MCP endpoint" aria-label="Copy MCP endpoint"><svg class="icon"><use href="#i-copy"/></svg></button></div><p>Use this URL in an MCP-compatible client to discover available tools.</p></section>
-    <section class="api-section"><h3>Gateway status</h3><pre id="api-health">Checking gateway status…</pre></section>
-  </dialog>
-
-  <div id="toast" class="toast" role="status" hidden></div>
-  <script src="/app.js" defer></script>
-</body>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="rustwa-api-base" content="">
+    <meta name="rustwa-csrf-endpoint" content="">
+    <meta name="rustwa-mcp-url" content="">
+    <title>RustWA</title>
+    <script type="module" crossorigin src="./app.js"></script>
+    <link rel="stylesheet" crossorigin href="./app.css">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20128%20128%22%20role%3D%22img%22%20aria-label%3D%22RustWA%22%3E%0A%20%20%3Ctitle%3ERustWA%3C%2Ftitle%3E%0A%20%20%3Cdefs%3E%0A%20%20%20%20%3Cmask%20id%3D%22bubble-cutout%22%20maskUnits%3D%22userSpaceOnUse%22%20x%3D%220%22%20y%3D%220%22%20width%3D%22128%22%20height%3D%22128%22%3E%0A%20%20%20%20%20%20%3Crect%20width%3D%22128%22%20height%3D%22128%22%20fill%3D%22white%22%2F%3E%0A%20%20%20%20%20%20%3Ccircle%20cx%3D%2264%22%20cy%3D%2261%22%20r%3D%2236%22%20fill%3D%22black%22%2F%3E%0A%20%20%20%20%20%20%3Cpath%20d%3D%22M36%2083%2026%20104%2050%2094Z%22%20fill%3D%22black%22%2F%3E%0A%20%20%20%20%3C%2Fmask%3E%0A%20%20%3C%2Fdefs%3E%0A%20%20%3Cg%20fill%3D%22%23CE422B%22%20mask%3D%22url(%23bubble-cutout)%22%3E%0A%20%20%20%20%3Ccircle%20cx%3D%2264%22%20cy%3D%2261%22%20r%3D%2247%22%2F%3E%0A%20%20%20%20%3Crect%20x%3D%2252%22%20y%3D%225%22%20width%3D%2224%22%20height%3D%2225%22%20rx%3D%225%22%2F%3E%0A%20%20%20%20%3Crect%20x%3D%2252%22%20y%3D%225%22%20width%3D%2224%22%20height%3D%2225%22%20rx%3D%225%22%20transform%3D%22rotate(45%2064%2061)%22%2F%3E%0A%20%20%20%20%3Crect%20x%3D%2252%22%20y%3D%225%22%20width%3D%2224%22%20height%3D%2225%22%20rx%3D%225%22%20transform%3D%22rotate(90%2064%2061)%22%2F%3E%0A%20%20%20%20%3Crect%20x%3D%2252%22%20y%3D%225%22%20width%3D%2224%22%20height%3D%2225%22%20rx%3D%225%22%20transform%3D%22rotate(135%2064%2061)%22%2F%3E%0A%20%20%20%20%3Crect%20x%3D%2252%22%20y%3D%225%22%20width%3D%2224%22%20height%3D%2225%22%20rx%3D%225%22%20transform%3D%22rotate(180%2064%2061)%22%2F%3E%0A%20%20%20%20%3Crect%20x%3D%2252%22%20y%3D%225%22%20width%3D%2224%22%20height%3D%2225%22%20rx%3D%225%22%20transform%3D%22rotate(270%2064%2061)%22%2F%3E%0A%20%20%20%20%3Crect%20x%3D%2252%22%20y%3D%225%22%20width%3D%2224%22%20height%3D%2225%22%20rx%3D%225%22%20transform%3D%22rotate(315%2064%2061)%22%2F%3E%0A%20%20%20%20%3Cpath%20d%3D%22M23%2083%209%20119%2052%20103Z%22%2F%3E%0A%20%20%3C%2Fg%3E%0A%20%20%3Cpath%20fill%3D%22%23CE422B%22%20transform%3D%22translate(22.6%2019.6)%20scale(.115)%22%20d%3D%22m444.35%20407.52%2087.1%2041.06c4%201.88%206.56%205.94%206.2%2010.34-.94%2011.46-5.54%2034.43-26.13%2055.02-58.12%2058.12-162.49-7.64-166.74-10.18-25.67-13.79-50.06-32.24-73.19-55.36-23.12-23.12-41.58-47.52-55.37-73.19-2.55-4.24-68.31-108.61-10.18-166.74%2020.59-20.59%2043.56-25.19%2055.02-26.13%204.41-.36%208.46%202.2%2010.34%206.2l41.07%2087.1c1.94%204.12%201.09%209.02-2.13%2012.24l-30.61%2030.61c-6.62%206.62-8.56%2016.93-4%2025.11%2011.17%2020.03%2026.19%2039.32%2043.59%2057.07%2017.75%2017.4%2037.04%2032.43%2057.07%2043.59%208.18%204.56%2018.48%202.62%2025.11-4l30.61-30.61c3.22-3.22%208.12-4.08%2012.24-2.13Z%22%2F%3E%0A%3C%2Fsvg%3E%0A">
+  </head>
+  <body><div id="root"></div></body>
 </html>

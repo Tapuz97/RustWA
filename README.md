@@ -4,6 +4,8 @@
 
 RustWA is a self-hosted WhatsApp linked-device gateway written in Rust. One service provides a browser dashboard, a REST API, and a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for AI agents.
 
+The browser includes messaging, account management and deployment settings. The [capability matrix](docs/capabilities.md) lists the implemented operations and protocol limits.
+
 RustWA uses [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) to connect an existing WhatsApp account as a companion device. The account owner approves linking from their phone. This transport works independently of the Meta Cloud API.
 
 > The linked-device protocol implementation is unofficial. WhatsApp may restrict accounts linked to third-party clients. See the [WhatsApp linked-device information](https://faq.whatsapp.com/378279804439436/) and [WhatsApp Business App Terms](https://www.whatsapp.com/legal/WhatsApp-Terms-for-WhatsApp-Business-App). Use accounts you own or administer and respect the privacy and messaging preferences of recipients.
@@ -160,6 +162,20 @@ Use the executable's actual absolute path (`rustwa.exe` on Windows). For stdio-o
 | `list_chats` | `id` | Recorded chats and latest recorded messages |
 | `list_messages` | `id`, optional `chat`, optional `limit` | Recorded messages, optionally filtered by chat JID |
 | `send_message` | `id`, `recipient`, `text` | Send a real text message to an international phone number or chat JID |
+| `get_settings`, `update_settings` | `instance_name`, `public_url`, optional `preferred_bind_address` on update | Read/update deployment settings |
+| `rename_session` | `id`, `name` | Change the local account display name, preserving the session ID |
+| `get_profile`, `set_profile_name`, `set_profile_about` | `id`, plus `name` or `about` for writes | Manage the account's WhatsApp profile |
+| `set_profile_picture`, `remove_profile_picture` | `id`, `jpeg_base64` for upload | Change or remove the account photo |
+| `get_chat_avatar` | `id`, `chat` | Read a contact or group's avatar URL where permitted |
+| `list_contacts`, `lookup_contact` | `id`, `recipient` for lookup | Known chat contacts and direct contact lookup |
+| `get_business_profile`, `update_business_profile` | `id`, `profile` delta for update | Business profile and supported opening-hour fields |
+| `list_catalog`, `list_collections` | `id`, optional `limit`, `after` | Paginated catalog and collection retrieval |
+| `list_labels`, `create_label`, `update_label`, `delete_label`, `assign_label` | `id`, typed label/action arguments | Business labels and custom chat lists |
+| `get_privacy`, `set_privacy` | `id`, `setting` for update | Supported account privacy values |
+| `chat_action` | `id`, `chat`, `action` | Archive, pin, mute, mark read/unread and reverse controls |
+| `list_groups`, `get_group`, `create_group` | `id`, `group` for lookup or creation | Group list, metadata and creation |
+| `set_group_subject`, `set_group_description`, `change_group_participants` | `id`, `group`, operation-specific fields | Group details and membership administration |
+| `get_group_invite`, `reset_group_invite`, `leave_group` | `id`, `group` | Manage group invites and membership |
 
 Example read-only flow using the connected account:
 
@@ -215,6 +231,21 @@ The REST API and browser client are served on the same port as MCP.
 | GET | `/api/v1/sessions/{id}/chats` | List recorded chats |
 | GET | `/api/v1/sessions/{id}/messages` | List recorded messages, with optional `chat` and `limit` query parameters |
 | POST | `/api/v1/sessions/{id}/messages` | Send text using JSON `recipient` and `text` |
+| GET, POST | `/api/v1/settings` | Deployment settings and effective listener info |
+| POST | `/api/v1/sessions/{id}/rename` | Rename the account display name with JSON `name` |
+| GET | `/api/v1/sessions/{id}/profile` | Own WhatsApp profile |
+| POST | `/api/v1/sessions/{id}/profile/name`, `/profile/about`, `/profile/picture`, `/profile/picture/remove` | Set name, About, base64 JPEG photo or remove photo |
+| GET | `/api/v1/sessions/{id}/chats/{chat}/avatar` | Get a contact or group avatar |
+| GET, POST | `/api/v1/sessions/{id}/business/profile` | Business profile details and partial updates |
+| GET | `/api/v1/sessions/{id}/business/catalog`, `/business/collections` | Read catalog and collections, optional `after`, `limit` |
+| GET | `/api/v1/sessions/{id}/contacts`, `/contacts/lookup?recipient=...` | Recorded chat contacts and contact lookup |
+| GET | `/api/v1/sessions/{id}/labels` | Labels, custom lists and memberships |
+| POST | `/api/v1/sessions/{id}/labels/create`, `/labels/{label_id}/update`, `/delete`, `/assign` | Manage labels and chat associations |
+| GET, POST | `/api/v1/sessions/{id}/privacy` | Read and update supported privacy settings |
+| POST | `/api/v1/sessions/{id}/chats/{chat}/actions` | Chat archive, pin, mute and read actions |
+| GET, POST | `/api/v1/sessions/{id}/groups` | List or create groups |
+| GET | `/api/v1/sessions/{id}/groups/{group}`, `/invite` | Group metadata and invite link |
+| POST | `/api/v1/sessions/{id}/groups/{group}/subject`, `/description`, `/participants`, `/leave`, `/invite/reset` | Group administration |
 
 Read-only examples using a session called `business`:
 
@@ -235,8 +266,10 @@ For sending, POST the following JSON to `/api/v1/sessions/business/messages`, re
 
 - Persistent multi-account linked-device sessions, QR and phone-code pairing, reconnect and disconnect controls.
 - Direct and group text messaging, incoming and outgoing message records, history synchronization provided by the linked-device transport, and delivery/read receipt events.
-- Shared browser dashboard, REST API and MCP tools.
-- Media transfer, contact/group administration and outbound webhooks are planned extensions beyond the current release. Historical messages are limited to what the linked-device protocol provides and RustWA records.
+- Verified linked-device identity mappings unify phone-number and LID chat aliases while retaining the original journal records.
+- Recipient/contact avatars, locale-aware phone-country selection, a shadcn browser client, deployment settings and account management.
+- WhatsApp profile, business profile, read-only product catalogs and collections, privacy, custom lists, labels, chat actions and group administration.
+- See the [capability matrix](docs/capabilities.md) for the remaining feature groups and linked-device limitations.
 
 The project has been built and checked with Clippy, and its automated tests cover the HTTP/MCP interfaces, address normalization and persisted message records. A Linux Docker deployment was paired with a test account, and sending, reading recorded self-chat messages and restoring the linked session after a service restart were exercised successfully. A separate message originating from another WhatsApp account is a distinct live test.
 
@@ -247,3 +280,14 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+The browser is built with React, Vite, Tailwind and shadcn source components. The compiled, dependency-free-at-runtime assets are tracked under `web/`. To develop or rebuild the frontend, use Node.js 24 and run:
+
+```bash
+cd frontend
+npm ci
+npm run check
+npm run build
+```
+
+The interface refinement follows [unslop by Damir Sokolovsky](https://heydamir.design/unslop) (CC BY 4.0). See [brand/README.md](brand/README.md) for the SVG mark.
