@@ -1,19 +1,22 @@
 //! Account-level WhatsApp operations using the linked-device SDK.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use whatsapp_rust::prelude::Client;
 use whatsapp_rust::wacore::iq::business::BusinessProfileUpdateSpec;
+use whatsapp_rust::wacore::iq::mex_operations::biz_get_categories;
 use whatsapp_rust::{
-    BusinessHourMode, BusinessHoursConfig, BusinessHoursUpdate, BusinessProfileUpdate,
-    CatalogOptions, ChatLabelsSyncState, CollectionOptions, DayOfWeek, Jid, Product,
-    ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
-    PushNameOutcome, TextStatusExpiry,
+    BlockingError, BusinessError, BusinessHourMode, BusinessHoursConfig, BusinessHoursUpdate,
+    BusinessProfileUpdate, CatalogOptions, ChatLabelsSyncState, CollectionOptions, DayOfWeek, Jid,
+    Product, ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
+    PushNameOutcome, TextStatusExpiry, WAPatchName,
 };
 
-use crate::transport::{ErrorKind, TransportError, TransportManager, parse_recipient};
+use crate::transport::{
+    ContactObservation, ErrorKind, TransportError, TransportManager, parse_recipient,
+};
 
 type Result<T> = std::result::Result<T, TransportError>;
 
@@ -237,6 +240,17 @@ pub async fn set_profile_picture(
     id: &str,
     data: Vec<u8>,
 ) -> Result<OperationResult> {
+    validate_profile_jpeg(&data)?;
+    let client = manager.client_for(id).await?;
+    client
+        .profile()
+        .set_profile_picture(data)
+        .await
+        .map_err(|_| unavailable("WhatsApp could not update the profile picture"))?;
+    Ok(success())
+}
+
+pub(crate) fn validate_profile_jpeg(data: &[u8]) -> Result<()> {
     // The SDK takes JPEG bytes directly and does not validate or resize them.
     // Reject oversized or non-JPEG payloads before accessing the account.
     if data.len() < 4
@@ -246,13 +260,7 @@ pub async fn set_profile_picture(
     {
         return Err(invalid("Provide a JPEG profile picture up to 5 MiB"));
     }
-    let client = manager.client_for(id).await?;
-    client
-        .profile()
-        .set_profile_picture(data)
-        .await
-        .map_err(|_| unavailable("WhatsApp could not update the profile picture"))?;
-    Ok(success())
+    Ok(())
 }
 
 pub async fn remove_profile_picture(
@@ -303,6 +311,75 @@ pub async fn list_groups(manager: &TransportManager, id: &str) -> Result<GroupLi
 pub struct BusinessCategoryEntry {
     pub id: String,
     pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct BusinessCategorySearch {
+    pub categories: Vec<BusinessCategoryEntry>,
+}
+
+fn category_query(query: &str, locale: Option<&str>) -> Result<biz_get_categories::Variables> {
+    let query = query.trim();
+    if query.is_empty() || query.len() > 128 || query.chars().any(char::is_control) {
+        return Err(invalid("Business category search must contain 1–128 bytes"));
+    }
+    let locale = locale.unwrap_or("en_US").replace('-', "_");
+    if locale.len() > 35
+        || !locale.split('_').all(|segment| {
+            (2..=8).contains(&segment.len())
+                && segment.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+    {
+        return Err(invalid("Enter a valid business category search locale"));
+    }
+    let mut params = biz_get_categories::QueryParams::default();
+    params.query = Some(query.to_owned());
+    params.locale = Some(locale);
+    let mut variables = biz_get_categories::Variables::default();
+    variables.query_params = Some(params);
+    Ok(variables)
+}
+
+fn decode_business_categories(data: serde_json::Value) -> Result<BusinessCategorySearch> {
+    let response: biz_get_categories::Response = serde_json::from_value(data)
+        .map_err(|_| unavailable("WhatsApp returned an unrecognized business category result"))?;
+    let raw = response
+        .whatsapp_catkit_typeahead_proxy
+        .and_then(|result| result.categories)
+        .ok_or_else(|| unavailable("WhatsApp business category search result is unavailable"))?;
+    let mut seen = HashSet::new();
+    let mut categories = Vec::new();
+    for entry in raw {
+        if let (Some(id), Some(name)) = (entry.id, entry.display_name)
+            && !id.is_empty()
+            && !name.is_empty()
+            && seen.insert(id.clone())
+        {
+            categories.push(BusinessCategoryEntry { id, name });
+        }
+    }
+    Ok(BusinessCategorySearch { categories })
+}
+
+pub async fn search_business_categories(
+    manager: &TransportManager,
+    id: &str,
+    query: &str,
+    locale: Option<&str>,
+) -> Result<BusinessCategorySearch> {
+    let variables = category_query(query, locale)?;
+    let client = manager.client_for(id).await?;
+    let request = whatsapp_rust::mex_operation!(biz_get_categories).request(variables);
+    let result = client
+        .mex()
+        .execute(request)
+        .await
+        .map_err(|_| unavailable("WhatsApp business category search is unavailable"))?;
+    decode_business_categories(
+        result.data.ok_or_else(|| {
+            unavailable("WhatsApp business category search result is unavailable")
+        })?,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -549,6 +626,11 @@ pub async fn lookup_contact(
 pub struct KnownContactEntry {
     pub jid: String,
     pub last_message_at: u64,
+    pub name: Option<String>,
+    pub first_name: Option<String>,
+    /// Unknown until a real contact write or app-state event has been observed.
+    pub saved: Option<bool>,
+    pub save_on_primary_addressbook: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -557,8 +639,204 @@ pub struct KnownContacts {
     pub contacts: Vec<KnownContactEntry>,
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ContactSaveInput {
+    pub recipient: String,
+    pub name: String,
+    #[serde(default)]
+    pub first_name: Option<String>,
+    #[serde(default)]
+    pub save_on_primary_addressbook: bool,
+}
+
+fn contact_name(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return Err(invalid(
+            "Contact names must contain 1–256 bytes and no control characters",
+        ));
+    }
+    Ok(value.to_owned())
+}
+
+fn valid_direct_contact(jid: &Jid, pn_only: bool) -> bool {
+    (jid.is_pn() || (!pn_only && jid.is_lid()))
+        && jid.device == 0
+        && jid.integrator == 0
+        && !jid.user.is_empty()
+        && jid.user != "0"
+        && jid.user.bytes().all(|byte| byte.is_ascii_digit())
+        && (!jid.is_pn() || ((6..=15).contains(&jid.user.len()) && !jid.user.starts_with('0')))
+}
+
+async fn contact_target(
+    manager: &TransportManager,
+    id: &str,
+    recipient: &str,
+    pn_only: bool,
+) -> Result<Jid> {
+    let jid = manager.canonical_chat(id, recipient).await?;
+    if !valid_direct_contact(&jid, pn_only) {
+        return Err(invalid(if pn_only {
+            "Saving or removing a contact requires a known international phone number"
+        } else {
+            "Contact blocking requires a direct WhatsApp address"
+        }));
+    }
+    Ok(jid)
+}
+
+pub async fn save_contact(
+    manager: &TransportManager,
+    id: &str,
+    input: ContactSaveInput,
+) -> Result<OperationResult> {
+    let name = contact_name(&input.name)?;
+    let first_name = input.first_name.as_deref().map(contact_name).transpose()?;
+    let jid = contact_target(manager, id, &input.recipient, true).await?;
+    let client = manager.client_for(id).await?;
+    let owner = own_jid(&client)?;
+    let changed_at = mutation_timestamp();
+    client
+        .chat_actions()
+        .save_contact(
+            &jid,
+            Some(name.clone()),
+            first_name.clone(),
+            input.save_on_primary_addressbook,
+        )
+        .await
+        .map_err(|_| unavailable("WhatsApp could not save the contact"))?;
+    let projected = manager
+        .observe_contact(
+            id,
+            &owner,
+            &jid,
+            ContactObservation {
+                name: Some(name),
+                first_name,
+                saved: true,
+                save_on_primary_addressbook: Some(input.save_on_primary_addressbook),
+                changed_at,
+            },
+        )
+        .await;
+    Ok(contact_mutation_result(projected))
+}
+
+pub async fn remove_contact(
+    manager: &TransportManager,
+    id: &str,
+    recipient: &str,
+) -> Result<OperationResult> {
+    let jid = contact_target(manager, id, recipient, true).await?;
+    let client = manager.client_for(id).await?;
+    let owner = own_jid(&client)?;
+    let changed_at = mutation_timestamp();
+    client
+        .chat_actions()
+        .remove_contact(&jid)
+        .await
+        .map_err(|_| unavailable("WhatsApp could not remove the contact"))?;
+    let projected = manager
+        .observe_contact(
+            id,
+            &owner,
+            &jid,
+            ContactObservation {
+                name: None,
+                first_name: None,
+                saved: false,
+                save_on_primary_addressbook: None,
+                changed_at,
+            },
+        )
+        .await;
+    Ok(contact_mutation_result(projected))
+}
+
+fn mutation_timestamp() -> Option<i64> {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis(),
+    )
+    .ok()
+}
+
+fn contact_mutation_result(projected: Result<()>) -> OperationResult {
+    if projected.is_ok() {
+        success()
+    } else {
+        OperationResult {
+            status: "synced_index_unavailable".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct BlockedContact {
+    pub jid: String,
+    pub timestamp: Option<u64>,
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct BlocklistView {
+    pub contacts: Vec<BlockedContact>,
+}
+
+pub async fn get_blocklist(manager: &TransportManager, id: &str) -> Result<BlocklistView> {
+    let client = manager.client_for(id).await?;
+    let entries = client
+        .blocking()
+        .get_blocklist()
+        .await
+        .map_err(|_| unavailable("WhatsApp could not read the blocked contacts"))?;
+    let keys: Vec<_> = entries
+        .iter()
+        .map(|entry| entry.jid.to_non_ad_string())
+        .collect();
+    let canonical = manager.canonical_chat_values(id, &keys).await?;
+    let mut dedup = BTreeMap::new();
+    for (entry, jid) in entries.into_iter().zip(canonical) {
+        dedup.entry(jid.clone()).or_insert_with(|| BlockedContact {
+            jid,
+            timestamp: entry.timestamp,
+            username: entry.username.map(|value| value.to_string()),
+        });
+    }
+    Ok(BlocklistView {
+        contacts: dedup.into_values().collect(),
+    })
+}
+
+pub async fn set_contact_blocked(
+    manager: &TransportManager,
+    id: &str,
+    recipient: &str,
+    blocked: bool,
+) -> Result<OperationResult> {
+    let jid = contact_target(manager, id, recipient, false).await?;
+    let client = manager.client_for(id).await?;
+    let blocking = client.blocking();
+    let result = if blocked {
+        blocking.block(&jid).await
+    } else {
+        blocking.unblock(&jid).await
+    };
+    result.map_err(|error| match error {
+        BlockingError::InvalidJid(_) => {
+            invalid("WhatsApp could not resolve the contact's phone and linked identities")
+        }
+        _ => unavailable("WhatsApp could not change the contact's blocking status"),
+    })?;
+    Ok(success())
+}
+
 pub async fn list_known_contacts(manager: &TransportManager, id: &str) -> Result<KnownContacts> {
-    let contacts = manager
+    let mut contacts: BTreeMap<_, _> = manager
         .list_chat_heads(id)
         .await?
         .into_iter()
@@ -567,16 +845,89 @@ pub async fn list_known_contacts(manager: &TransportManager, id: &str) -> Result
             if !jid.is_pn() && !jid.is_lid() {
                 return None;
             }
-            Some(KnownContactEntry {
+            let entry = KnownContactEntry {
                 jid: jid.to_string(),
                 last_message_at: head.timestamp,
-            })
+                name: None,
+                first_name: None,
+                saved: None,
+                save_on_primary_addressbook: None,
+            };
+            Some((entry.jid.clone(), entry))
         })
         .collect();
+    let observations = manager.contact_observations(id).await?;
+    let keys: Vec<_> = observations.keys().cloned().collect();
+    let canonical = manager.canonical_chat_values(id, &keys).await?;
+    let mut latest: BTreeMap<String, ContactObservation> = BTreeMap::new();
+    for ((_, observation), jid) in observations.into_iter().zip(canonical) {
+        let replace = latest.get(&jid).is_none_or(|previous| {
+            observation.changed_at > previous.changed_at
+                || (observation.changed_at == previous.changed_at && !observation.saved)
+        });
+        if replace {
+            latest.insert(jid, observation);
+        }
+    }
+    for (jid, observation) in latest {
+        if !observation.saved && !contacts.contains_key(&jid) {
+            continue;
+        }
+        let entry = contacts
+            .entry(jid.clone())
+            .or_insert_with(|| KnownContactEntry {
+                jid,
+                last_message_at: 0,
+                name: None,
+                first_name: None,
+                saved: None,
+                save_on_primary_addressbook: None,
+            });
+        entry.name = observation.name;
+        entry.first_name = observation.first_name;
+        entry.saved = Some(observation.saved);
+        entry.save_on_primary_addressbook = observation.save_on_primary_addressbook;
+    }
+    let mut contacts: Vec<_> = contacts.into_values().collect();
+    contacts.sort_by(|left, right| {
+        right
+            .last_message_at
+            .cmp(&left.last_message_at)
+            .then_with(|| left.jid.cmp(&right.jid))
+    });
     Ok(KnownContacts {
-        source: "recorded_chats",
+        source: "synced_contacts_and_recorded_chats",
         contacts,
     })
+}
+
+/// Explicitly replay the SDK's contact app-state collection. The SDK report
+/// confirms dispatch to the event bus, not completion of every local handler.
+/// Existing observations are kept: absent snapshot entries do not prove a
+/// contact was deleted, and a partial replay should not discard known state.
+pub async fn sync_contacts(manager: &TransportManager, id: &str) -> Result<OperationResult> {
+    let guard = manager.begin_contact_sync(id).await?;
+    let client = manager.client_for(id).await?;
+    // A caller's timeout must not cancel an SDK snapshot while the SDK is
+    // committing collection state. Dropping the join handle detaches safely.
+    tokio::spawn(async move {
+        let _guard = guard;
+        let collection = WAPatchName::CriticalUnblockLow;
+        let report = client
+            .resync_app_state_collection(collection)
+            .await
+            .map_err(|_| unavailable("WhatsApp could not replay the saved contacts collection"))?;
+        if !report.synced.contains(&collection) {
+            return Err(unavailable(
+                "WhatsApp contact replay did not complete; try again later",
+            ));
+        }
+        Ok(OperationResult {
+            status: "sync_pending".into(),
+        })
+    })
+    .await
+    .map_err(|_| unavailable("WhatsApp contact replay could not finish"))?
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -638,6 +989,30 @@ fn catalog_limit(limit: Option<u32>, after: Option<&str>) -> Result<u32> {
     Ok(limit)
 }
 
+fn catalog_error(error: BusinessError) -> TransportError {
+    match error {
+        BusinessError::CatalogOwnerRecoveryRequired => {
+            unavailable("WhatsApp requires catalog account recovery in its Business app")
+        }
+        BusinessError::OwnCatalogUnsupported => {
+            unavailable("WhatsApp business catalog requires an authenticated account connection")
+        }
+        BusinessError::CatalogOwnerAuthentication { .. } => {
+            unavailable("WhatsApp could not authenticate this account for catalog management")
+        }
+        BusinessError::CatalogGraphQl { .. } | BusinessError::CatalogHttp(_) => {
+            unavailable("WhatsApp rejected the account's catalog request")
+        }
+        BusinessError::CatalogTransport => {
+            unavailable("WhatsApp catalog service could not be reached")
+        }
+        BusinessError::MalformedResponse { .. } => {
+            unavailable("WhatsApp catalog response was not recognized")
+        }
+        _ => unavailable("WhatsApp business catalog is unavailable for this account"),
+    }
+}
+
 pub async fn list_catalog(
     manager: &TransportManager,
     id: &str,
@@ -655,7 +1030,7 @@ pub async fn list_catalog(
         .business()
         .get_catalog(&jid, &options)
         .await
-        .map_err(|_| unavailable("WhatsApp business catalog is unavailable for this account"))?;
+        .map_err(catalog_error)?;
     Ok(CatalogPage {
         products: page.products.into_iter().map(Into::into).collect(),
         after_cursor: page.after_cursor,
@@ -697,9 +1072,7 @@ pub async fn list_collections(
         .business()
         .get_collections(&jid, &options)
         .await
-        .map_err(|_| {
-            unavailable("WhatsApp business collections are unavailable for this account")
-        })?;
+        .map_err(catalog_error)?;
     Ok(CollectionsPage {
         collections: page
             .collections
@@ -724,6 +1097,7 @@ pub struct LabelEntry {
     pub custom: bool,
     pub list_type: Option<i32>,
     pub immutable: Option<bool>,
+    pub assignable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -785,6 +1159,7 @@ pub async fn list_labels(manager: &TransportManager, id: &str) -> Result<LabelsV
             .into_iter()
             .map(|label| LabelEntry {
                 custom: label.is_custom(),
+                assignable: crate::operations::label_can_assign(&label),
                 id: label.id,
                 name: label.name,
                 color: label.color,
@@ -799,6 +1174,45 @@ pub async fn list_labels(manager: &TransportManager, id: &str) -> Result<LabelsV
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_contact_mutations_are_bounded_and_direct() {
+        assert_eq!(contact_name("  Example  ").unwrap(), "Example");
+        assert!(contact_name("").is_err());
+        assert!(contact_name("example\nname").is_err());
+        assert!(contact_name(&"x".repeat(257)).is_err());
+        let pn = parse_recipient("+12025550123").unwrap();
+        let lid = parse_recipient("12345@lid").unwrap();
+        let group = parse_recipient("12345@g.us").unwrap();
+        assert!(valid_direct_contact(&pn, true));
+        assert!(!valid_direct_contact(&lid, true));
+        assert!(valid_direct_contact(&lid, false));
+        assert!(!valid_direct_contact(&group, false));
+    }
+
+    #[test]
+    fn category_typeahead_uses_bounded_query_and_preserves_result_order() {
+        assert!(category_query("", None).is_err());
+        assert!(category_query("valid", Some("en/US")).is_err());
+        let variables = category_query("  Shop  ", Some("he-IL")).unwrap();
+        let encoded = serde_json::to_value(variables).unwrap();
+        assert_eq!(encoded["query_params"]["query"], "Shop");
+        assert_eq!(encoded["query_params"]["locale"], "he_IL");
+        assert!(encoded["query_params"].get("operation").is_none());
+        let result = decode_business_categories(serde_json::json!({
+            "whatsapp_catkit_typeahead_proxy": {"categories": [
+                {"id":"2", "display_name":"Shop"},
+                {"id":"1", "display_name":"Retail"},
+                {"id":"2", "display_name":"Shop"},
+                {"id":"3"}
+            ]}
+        }))
+        .unwrap();
+        assert_eq!(result.categories.len(), 2);
+        assert_eq!(result.categories[0].id, "2");
+        assert_eq!(result.categories[1].name, "Retail");
+        assert!(decode_business_categories(serde_json::json!({})).is_err());
+    }
 
     #[test]
     fn catalog_paging_limits_are_bounded() {

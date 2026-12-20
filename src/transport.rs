@@ -1,6 +1,6 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -452,11 +452,78 @@ struct Running {
     task: JoinHandle<()>,
 }
 
+/// A contact state observed through the WhatsApp app-state event stream or an
+/// acknowledged SDK mutation. A tombstone prevents stale replayed contact names
+/// from reappearing after an observed removal.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct ContactObservation {
+    pub(crate) name: Option<String>,
+    pub(crate) first_name: Option<String>,
+    pub(crate) saved: bool,
+    pub(crate) save_on_primary_addressbook: Option<bool>,
+    pub(crate) changed_at: Option<i64>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct ContactProjection {
+    owner: Option<String>,
+    records: BTreeMap<String, ContactObservation>,
+}
+
+impl ContactProjection {
+    async fn load(path: &Path) -> Self {
+        match fs::read(path).await {
+            Ok(data) => serde_json::from_slice(&data).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    async fn persist(&self, path: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(|_| storage_error())?;
+        let temporary = path.with_extension("json.tmp");
+        fs::write(&temporary, bytes)
+            .await
+            .map_err(|_| storage_error())?;
+        fs::rename(&temporary, path)
+            .await
+            .map_err(|_| storage_error())
+    }
+
+    fn activate(&mut self, owner: &str) -> bool {
+        if self.owner.as_deref() == Some(owner) {
+            return false;
+        }
+        self.records.clear();
+        self.owner = Some(owner.to_owned());
+        true
+    }
+
+    fn observe(&mut self, owner: &str, jid: &str, observation: ContactObservation) -> bool {
+        if self.owner.is_none() {
+            self.activate(owner);
+        }
+        if self.owner.as_deref() != Some(owner)
+            || self.records.get(jid).is_some_and(|previous| {
+                (previous.changed_at.is_some() && observation.changed_at < previous.changed_at)
+                    || (observation.changed_at == previous.changed_at
+                        && !previous.saved
+                        && observation.saved)
+            })
+        {
+            return false;
+        }
+        self.records.insert(jid.to_owned(), observation);
+        true
+    }
+}
+
 struct Session {
     directory: PathBuf,
     info: RwLock<SessionInfo>,
     journal: Mutex<Journal>,
     aliases: Mutex<AliasCache>,
+    contacts: Mutex<ContactProjection>,
+    contact_sync: Arc<Mutex<()>>,
     running: Mutex<Option<Running>>,
     management: Mutex<()>,
 }
@@ -465,6 +532,7 @@ impl Session {
     async fn open(id: String, directory: PathBuf) -> Result<Arc<Self>> {
         let journal = Journal::open(&directory.join("messages.jsonl")).await?;
         let aliases = ConversationAliases::load(&directory.join("conversation-aliases.json")).await;
+        let contacts = ContactProjection::load(&directory.join("synced-contacts.json")).await;
         Ok(Arc::new(Self {
             directory,
             info: RwLock::new(SessionInfo {
@@ -482,9 +550,46 @@ impl Session {
                 aliases,
                 refreshed: None,
             }),
+            contacts: Mutex::new(contacts),
+            contact_sync: Arc::new(Mutex::new(())),
             running: Mutex::new(None),
             management: Mutex::new(()),
         }))
+    }
+
+    async fn activate_contacts(&self, owner: &str) -> Result<()> {
+        let mut contacts = self.contacts.lock().await;
+        if contacts.activate(owner) {
+            contacts
+                .persist(&self.directory.join("synced-contacts.json"))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn observe_contact(
+        &self,
+        owner: &str,
+        jid: &Jid,
+        observation: ContactObservation,
+    ) -> Result<()> {
+        if !jid.is_pn() && !jid.is_lid() {
+            return Ok(());
+        }
+        let mut contacts = self.contacts.lock().await;
+        if contacts
+            .owner
+            .as_deref()
+            .is_some_and(|previous| previous != owner)
+        {
+            return Err(storage_error());
+        }
+        if contacts.observe(owner, &jid.to_non_ad_string(), observation) {
+            contacts
+                .persist(&self.directory.join("synced-contacts.json"))
+                .await?;
+        }
+        Ok(())
     }
 
     async fn status(&self) -> SessionInfo {
@@ -639,6 +744,10 @@ impl Session {
                 async move {
                     if let Some(session) = session.upgrade() {
                         session.refresh_aliases(&client, true).await;
+                        if let Some(owner) = client.pn().or_else(|| client.lid()) {
+                            let _result =
+                                session.activate_contacts(&owner.to_non_ad_string()).await;
+                        }
                         let mut info = session.info.write().await;
                         info.status = "connected".into();
                         info.account = client
@@ -697,14 +806,56 @@ impl Session {
                     EventKind::Disconnected,
                     EventKind::Receipt,
                     EventKind::HistorySync,
+                    EventKind::ContactUpdate,
+                    EventKind::ContactRemoved,
                 ],
-                move |event, _client| {
+                move |event, client| {
                     let session = other_session.clone();
                     async move {
                         let Some(session) = session.upgrade() else {
                             return;
                         };
                         match &*event {
+                            Event::ContactUpdate(update) => {
+                                if let Some(owner) = client.pn().or_else(|| client.lid()) {
+                                    let _result = session
+                                        .observe_contact(
+                                            &owner.to_non_ad_string(),
+                                            &update.jid,
+                                            ContactObservation {
+                                                name: update.action.full_name.clone(),
+                                                first_name: update.action.first_name.clone(),
+                                                saved: true,
+                                                save_on_primary_addressbook: update
+                                                    .action
+                                                    .save_on_primary_addressbook,
+                                                changed_at: update
+                                                    .action_timestamp
+                                                    .map(|value| value.as_millis()),
+                                            },
+                                        )
+                                        .await;
+                                }
+                            }
+                            Event::ContactRemoved(update) => {
+                                if let Some(owner) = client.pn().or_else(|| client.lid()) {
+                                    let _result = session
+                                        .observe_contact(
+                                            &owner.to_non_ad_string(),
+                                            &update.jid,
+                                            ContactObservation {
+                                                name: None,
+                                                first_name: None,
+                                                saved: false,
+                                                save_on_primary_addressbook: None,
+                                                changed_at: update
+                                                    .action_timestamp
+                                                    .map(|value| value.as_millis()),
+                                            },
+                                        )
+                                        .await;
+                                }
+                            }
                             Event::Disconnected(_) => {
                                 let mut info = session.info.write().await;
                                 if info.status != "logged_out" {
@@ -738,9 +889,9 @@ impl Session {
                             Event::HistorySync(history) => {
                                 let Some(history) = history.get() else { return };
                                 let id = session.info.read().await.id.clone();
-                                let own_jid = _client
+                                let own_jid = client
                                     .pn()
-                                    .or_else(|| _client.lid())
+                                    .or_else(|| client.lid())
                                     .map(|jid| jid.to_non_ad_string())
                                     .unwrap_or_default();
                                 let mut messages = Vec::new();
@@ -851,6 +1002,44 @@ pub struct TransportManager {
 }
 
 impl TransportManager {
+    pub(crate) async fn begin_contact_sync(
+        &self,
+        id: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        self.session(id)
+            .await?
+            .contact_sync
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| {
+                TransportError::new(
+                    ErrorKind::Conflict,
+                    "A contact collection replay is already running for this account",
+                )
+            })
+    }
+
+    pub(crate) async fn contact_observations(
+        &self,
+        id: &str,
+    ) -> Result<BTreeMap<String, ContactObservation>> {
+        let session = self.session(id).await?;
+        let entries = session.contacts.lock().await.records.clone();
+        Ok(entries)
+    }
+
+    pub(crate) async fn observe_contact(
+        &self,
+        id: &str,
+        owner: &Jid,
+        jid: &Jid,
+        observation: ContactObservation,
+    ) -> Result<()> {
+        self.session(id)
+            .await?
+            .observe_contact(&owner.to_non_ad_string(), jid, observation)
+            .await
+    }
     pub async fn list_chat_heads(&self, id: &str) -> Result<Vec<Message>> {
         let session = self.session(id).await?;
         let aliases = session.conversation_aliases().await;
@@ -1174,6 +1363,87 @@ impl TransportManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn contact_projection_persists_removals_and_keeps_owners_separate() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rustwa-contact-projection-{}-{unique}.json",
+            std::process::id()
+        ));
+        let owner = "12025550101@s.whatsapp.net";
+        let other_owner = "12025550102@s.whatsapp.net";
+        let contact = "12025550103@s.whatsapp.net";
+        let saved = ContactObservation {
+            name: Some("Test contact".into()),
+            first_name: Some("Test".into()),
+            saved: true,
+            save_on_primary_addressbook: Some(false),
+            changed_at: Some(10),
+        };
+        let removed = ContactObservation {
+            name: None,
+            first_name: None,
+            saved: false,
+            save_on_primary_addressbook: None,
+            changed_at: Some(20),
+        };
+        let mut projection = ContactProjection::default();
+        assert!(projection.observe(owner, contact, saved.clone()));
+        assert!(!projection.observe(other_owner, contact, removed.clone()));
+        assert!(projection.records[contact].saved);
+        assert!(projection.observe(owner, contact, removed));
+        assert!(!projection.observe(owner, contact, saved.clone()));
+        let mut same_timestamp_save = saved.clone();
+        same_timestamp_save.changed_at = Some(20);
+        assert!(!projection.observe(owner, contact, same_timestamp_save));
+        projection.persist(&path).await.unwrap();
+        let mut loaded = ContactProjection::load(&path).await;
+        assert!(!loaded.records[contact].saved);
+        assert!(!loaded.activate(owner));
+        assert!(loaded.activate(other_owner));
+        assert!(loaded.records.is_empty());
+        assert!(!loaded.observe(owner, contact, saved));
+        fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn contact_replay_guard_is_scoped_to_one_session() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rustwa-contact-guard-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("account-a")).await.unwrap();
+        fs::create_dir_all(root.join("account-b")).await.unwrap();
+        let a = Session::open("account-a".into(), root.join("account-a"))
+            .await
+            .unwrap();
+        let b = Session::open("account-b".into(), root.join("account-b"))
+            .await
+            .unwrap();
+        let manager = TransportManager {
+            root: Arc::new(root.clone()),
+            sessions: Arc::new(RwLock::new(HashMap::from([
+                ("account-a".into(), a),
+                ("account-b".into(), b),
+            ]))),
+        };
+        let a_guard = manager.begin_contact_sync("account-a").await.unwrap();
+        assert!(manager.begin_contact_sync("account-a").await.is_err());
+        let b_guard = manager.begin_contact_sync("account-b").await.unwrap();
+        drop(a_guard);
+        assert!(manager.begin_contact_sync("account-a").await.is_ok());
+        drop(b_guard);
+        drop(manager);
+        fs::remove_dir_all(root).await.unwrap();
+    }
 
     #[test]
     fn session_ids_and_recipients_are_validated() {

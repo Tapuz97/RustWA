@@ -189,9 +189,22 @@ struct SessionBusinessInput {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct SessionBusinessCategoryQuery {
+    id: String,
+    query: String,
+    locale: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct SessionContactInput {
     id: String,
     recipient: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionContactSave {
+    id: String,
+    contact: account::ContactSaveInput,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -225,6 +238,12 @@ struct SessionLabelAssign {
 struct SessionPrivacyInput {
     id: String,
     setting: operations::PrivacyInput,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionDisappearingInput {
+    id: String,
+    duration: u32,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -272,6 +291,33 @@ struct SessionGroupParticipants {
     group: String,
     action: groups::GroupParticipantAction,
     participants: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionGroupSetting {
+    id: String,
+    group: String,
+    setting: groups::GroupSettingInput,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionGroupMembership {
+    id: String,
+    group: String,
+    request: groups::GroupMembershipInput,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionGroupJoin {
+    id: String,
+    invite: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionGroupPicture {
+    id: String,
+    group: String,
+    jpeg_base64: String,
 }
 
 impl AppState {
@@ -905,6 +951,97 @@ impl RustWaServer {
     }
 
     #[tool(
+        description = "Change a supported WhatsApp group setting with the account owner's authorization."
+    )]
+    async fn set_group_setting(
+        &self,
+        Parameters(input): Parameters<SessionGroupSetting>,
+    ) -> Result<Json<groups::GroupOperation>, ErrorData> {
+        groups::set_group_setting(
+            &self.state.transport,
+            &input.id,
+            &input.group,
+            input.setting,
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+    }
+
+    #[tool(description = "Read pending membership requests for an administered WhatsApp group.")]
+    async fn list_membership_requests(
+        &self,
+        Parameters(input): Parameters<SessionGroupId>,
+    ) -> Result<Json<groups::GroupMembershipRequests>, ErrorData> {
+        groups::list_membership_requests(&self.state.transport, &input.id, &input.group)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Approve or reject specific WhatsApp group membership requests with the account owner's authorization."
+    )]
+    async fn resolve_membership_requests(
+        &self,
+        Parameters(input): Parameters<SessionGroupMembership>,
+    ) -> Result<Json<groups::GroupParticipantChanges>, ErrorData> {
+        groups::resolve_membership_requests(
+            &self.state.transport,
+            &input.id,
+            &input.group,
+            input.request,
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Join a WhatsApp group using an invitation code or link with the account owner's authorization."
+    )]
+    async fn join_group(
+        &self,
+        Parameters(input): Parameters<SessionGroupJoin>,
+    ) -> Result<Json<groups::GroupJoinResult>, ErrorData> {
+        groups::join_group(&self.state.transport, &input.id, &input.invite)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Set a WhatsApp group picture using a base64 JPEG of at most 5 MiB, with the account owner's authorization."
+    )]
+    async fn set_group_picture(
+        &self,
+        Parameters(input): Parameters<SessionGroupPicture>,
+    ) -> Result<Json<groups::GroupOperation>, ErrorData> {
+        let data = admin_api::PictureInput {
+            jpeg_base64: input.jpeg_base64,
+        }
+        .decode()
+        .map_err(mcp_error)?;
+        groups::set_group_picture(&self.state.transport, &input.id, &input.group, data)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Remove a WhatsApp group picture with explicit account-owner authorization."
+    )]
+    async fn remove_group_picture(
+        &self,
+        Parameters(input): Parameters<SessionGroupId>,
+    ) -> Result<Json<groups::GroupOperation>, ErrorData> {
+        groups::remove_group_picture(&self.state.transport, &input.id, &input.group)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
         description = "List the account's WhatsApp Business catalog products with optional pagination."
     )]
     async fn list_catalog(
@@ -952,6 +1089,24 @@ impl RustWaServer {
     }
 
     #[tool(
+        description = "Search WhatsApp's business category directory for the selected account using a name or search term and optional locale."
+    )]
+    async fn search_business_categories(
+        &self,
+        Parameters(input): Parameters<SessionBusinessCategoryQuery>,
+    ) -> Result<Json<account::BusinessCategorySearch>, ErrorData> {
+        account::search_business_categories(
+            &self.state.transport,
+            &input.id,
+            &input.query,
+            input.locale.as_deref(),
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
+    }
+
+    #[tool(
         description = "Update selected WhatsApp Business profile fields with the account owner's authorization. Omitted fields are preserved."
     )]
     async fn update_business_profile(
@@ -965,7 +1120,7 @@ impl RustWaServer {
     }
 
     #[tool(
-        description = "List direct-contact addresses from the account's recorded chats. Results are limited to the recorded chat history."
+        description = "List direct-contact addresses available to this linked WhatsApp account."
     )]
     async fn list_contacts(
         &self,
@@ -985,6 +1140,82 @@ impl RustWaServer {
         Parameters(input): Parameters<SessionContactInput>,
     ) -> Result<Json<account::ContactView>, ErrorData> {
         account::lookup_contact(&self.state.transport, &input.id, &input.recipient)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Save or update a WhatsApp contact with the account owner's authorization. Optionally save it to the primary phone's address book."
+    )]
+    async fn save_contact(
+        &self,
+        Parameters(input): Parameters<SessionContactSave>,
+    ) -> Result<Json<account::OperationResult>, ErrorData> {
+        account::save_contact(&self.state.transport, &input.id, input.contact)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Remove a saved WhatsApp contact with explicit account-owner authorization."
+    )]
+    async fn remove_contact(
+        &self,
+        Parameters(input): Parameters<SessionContactInput>,
+    ) -> Result<Json<account::OperationResult>, ErrorData> {
+        account::remove_contact(&self.state.transport, &input.id, &input.recipient)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(description = "Read the selected WhatsApp account's blocked contacts.")]
+    async fn get_blocklist(
+        &self,
+        Parameters(input): Parameters<SessionId>,
+    ) -> Result<Json<account::BlocklistView>, ErrorData> {
+        account::get_blocklist(&self.state.transport, &input.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Request replay of the selected account's contact app-state collection with the owner's authorization. Contact synchronization can continue after the request returns."
+    )]
+    async fn sync_contacts(
+        &self,
+        Parameters(input): Parameters<SessionId>,
+    ) -> Result<Json<account::OperationResult>, ErrorData> {
+        account::sync_contacts(&self.state.transport, &input.id)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Block a specified WhatsApp contact with explicit account-owner authorization."
+    )]
+    async fn block_contact(
+        &self,
+        Parameters(input): Parameters<SessionContactInput>,
+    ) -> Result<Json<account::OperationResult>, ErrorData> {
+        account::set_contact_blocked(&self.state.transport, &input.id, &input.recipient, true)
+            .await
+            .map(Json)
+            .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Unblock a specified WhatsApp contact with the account owner's authorization."
+    )]
+    async fn unblock_contact(
+        &self,
+        Parameters(input): Parameters<SessionContactInput>,
+    ) -> Result<Json<account::OperationResult>, ErrorData> {
+        account::set_contact_blocked(&self.state.transport, &input.id, &input.recipient, false)
             .await
             .map(Json)
             .map_err(mcp_error)
@@ -1088,6 +1319,25 @@ impl RustWaServer {
             .await
             .map(Json)
             .map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Set the default WhatsApp disappearing-message duration for new chats, in seconds (0 to disable), with the account owner's authorization."
+    )]
+    async fn set_default_disappearing(
+        &self,
+        Parameters(input): Parameters<SessionDisappearingInput>,
+    ) -> Result<Json<operations::OperationResult>, ErrorData> {
+        operations::set_default_disappearing(
+            &self.state.transport,
+            &input.id,
+            operations::DisappearingInput {
+                duration: input.duration,
+            },
+        )
+        .await
+        .map(Json)
+        .map_err(mcp_error)
     }
 
     #[tool(
@@ -1393,6 +1643,10 @@ mod tests {
             "groups",
             "business/catalog",
             "business/profile",
+            "business/categories?query=coffee&locale=en-US",
+            "contacts",
+            "contacts/blocklist",
+            "groups/123%40g.us/membership-requests",
             "labels",
             "privacy",
         ] {
@@ -1424,6 +1678,82 @@ mod tests {
         let reopened = settings::SettingsStore::open(&directory).await.unwrap();
         assert!(reopened.snapshot().await.session_names.is_empty());
         drop(reopened);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn writable_account_routes_and_mcp_tools_require_a_selected_account() {
+        let (router, directory) = test_router().await;
+        for (suffix, body) in [
+            (
+                "contacts/save",
+                json!({"recipient":"15551234567","name":"Example contact"}),
+            ),
+            ("contacts/sync", json!({})),
+            ("contacts/remove", json!({"recipient":"15551234567"})),
+            ("contacts/block", json!({"recipient":"15551234567"})),
+            ("contacts/unblock", json!({"recipient":"15551234567"})),
+            ("groups/join", json!({"invite":"abcdefghijklmnopqrstuv"})),
+            (
+                "groups/123%40g.us/settings",
+                json!({"setting":"announcement","enabled":true}),
+            ),
+            (
+                "groups/123%40g.us/membership-requests",
+                json!({"action":"approve","participants":["15551234567"]}),
+            ),
+            ("groups/123%40g.us/picture/remove", json!({})),
+            ("privacy/disappearing", json!({"duration":86400})),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post(format!("/api/v1/sessions/missing/{suffix}"))
+                        .header("host", HTTP_ADDRESS)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{suffix}");
+        }
+        let response = router
+            .clone()
+            .oneshot(mcp_request(
+                HTTP_ADDRESS,
+                None,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listing: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 256 * 1024).await.unwrap())
+                .unwrap();
+        let tools = listing["result"]["tools"].as_array().unwrap();
+        for name in [
+            "save_contact",
+            "sync_contacts",
+            "remove_contact",
+            "get_blocklist",
+            "block_contact",
+            "unblock_contact",
+            "set_group_setting",
+            "list_membership_requests",
+            "resolve_membership_requests",
+            "join_group",
+            "set_group_picture",
+            "remove_group_picture",
+            "set_default_disappearing",
+            "search_business_categories",
+        ] {
+            assert!(
+                tools.iter().any(|tool| tool["name"] == name),
+                "Missing MCP tool {name}"
+            );
+        }
+        drop(router);
         fs::remove_dir_all(directory).unwrap();
     }
 

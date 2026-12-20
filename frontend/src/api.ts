@@ -47,17 +47,20 @@ export interface Profile { jid: string; name: string; about: string | null; abou
 export interface BusinessProfile {
   description?: string | null; email?: string | null; websites?: string[]; address?: string | null;
   categories?: {id: string; name: string}[];
-  business_hours?: {timezone?: string; config?: {day_of_week: string; mode: string; open_time?: string; close_time?: string}[]};
+  business_hours?: {timezone?: string; config?: {day_of_week: string; mode: string; open_time?: number | string | null; close_time?: number | string | null}[]};
 }
 export interface Product {id: string; name: string; description?: string; retailer_id?: string; price_amount_1000?: number | string | null; currency?: string | null; image_url?: string | null; is_hidden?: boolean; availability?: string; review_status?: string}
 export interface Collection {id: string; name: string; products?: Product[]; review_status?: string; items_may_be_truncated?: boolean}
 export interface Catalog {products: Product[]; after_cursor?: string | null; before_cursor?: string | null}
 export interface Collections {collections: Collection[]; after_cursor?: string | null}
-export interface LabelItem {id: string; name: string; color?: number | null; custom?: boolean; list_type?: string | null; immutable?: boolean}
+export interface LabelItem {id: string; name: string; color?: number | null; custom?: boolean; list_type?: number | string | null; immutable?: boolean; editable?: boolean; assignable?: boolean}
 export interface Membership {label_id: string; chat: string}
 export interface Labels {sync_state: string; labels: LabelItem[]; memberships: Membership[]}
-export interface Privacy {settings: {category:string; value:string}[]}
+export interface Privacy {settings: {category:string; value:string; allowed_values?: string[]}[]}
 export interface Group {id: string; subject: string; participant_count: number}
+export interface ContactEntry { jid:string; last_message_at:number; name?:string | null; first_name?:string | null; saved?:boolean | null; save_on_primary_addressbook?:boolean | null }
+export interface Contacts { source:string; contacts:ContactEntry[] }
+export interface Blocklist { contacts:{jid:string}[] }
 export interface Lookup {jid: string; status?: string; is_business?: boolean; username?: string; registered?: boolean}
 
 export const nameOf = (session: Session) => session.display_name || session.id;

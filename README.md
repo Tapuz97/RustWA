@@ -167,15 +167,24 @@ Use the executable's actual absolute path (`rustwa.exe` on Windows). For stdio-o
 | `get_profile`, `set_profile_name`, `set_profile_about` | `id`, plus `name` or `about` for writes | Manage the account's WhatsApp profile |
 | `set_profile_picture`, `remove_profile_picture` | `id`, `jpeg_base64` for upload | Change or remove the account photo |
 | `get_chat_avatar` | `id`, `chat` | Read a contact or group's avatar URL where permitted |
-| `list_contacts`, `lookup_contact` | `id`, `recipient` for lookup | Known chat contacts and direct contact lookup |
+| `list_contacts`, `lookup_contact` | `id`, `recipient` for lookup | Synchronized known contacts and direct contact lookup |
+| `save_contact`, `remove_contact` | `id`, `contact` with `recipient`, `name`, optional `first_name` and `save_on_primary_addressbook` for save; `recipient` for removal | Save, rename or remove a WhatsApp contact |
+| `sync_contacts` | `id` | Request replay of the contact app-state collection; synchronization can continue after the call returns |
+| `get_blocklist`, `block_contact`, `unblock_contact` | `id`, `recipient` for changes | Read and manage blocked contacts |
 | `get_business_profile`, `update_business_profile` | `id`, `profile` delta for update | Business profile and supported opening-hour fields |
+| `search_business_categories` | `id`, `query`, optional `locale` | Search the WhatsApp business category directory |
 | `list_catalog`, `list_collections` | `id`, optional `limit`, `after` | Paginated catalog and collection retrieval |
 | `list_labels`, `create_label`, `update_label`, `delete_label`, `assign_label` | `id`, typed label/action arguments | Business labels and custom chat lists |
 | `get_privacy`, `set_privacy` | `id`, `setting` for update | Supported account privacy values |
+| `set_default_disappearing` | `id`, `duration` in seconds | Set default disappearing-message timer for new chats |
 | `chat_action` | `id`, `chat`, `action` | Archive, pin, mute, mark read/unread and reverse controls |
 | `list_groups`, `get_group`, `create_group` | `id`, `group` for lookup or creation | Group list, metadata and creation |
 | `set_group_subject`, `set_group_description`, `change_group_participants` | `id`, `group`, operation-specific fields | Group details and membership administration |
 | `get_group_invite`, `reset_group_invite`, `leave_group` | `id`, `group` | Manage group invites and membership |
+| `set_group_setting` | `id`, `group`, `setting` | Update supported group permissions, membership approval and message timer |
+| `list_membership_requests`, `resolve_membership_requests` | `id`, `group`, `request` for approval/rejection | Manage pending group join requests |
+| `join_group` | `id`, `invite` | Join a group by invitation |
+| `set_group_picture`, `remove_group_picture` | `id`, `group`, `jpeg_base64` for upload | Change or remove group photo |
 
 Example read-only flow using the connected account:
 
@@ -237,15 +246,21 @@ The REST API and browser client are served on the same port as MCP.
 | POST | `/api/v1/sessions/{id}/profile/name`, `/profile/about`, `/profile/picture`, `/profile/picture/remove` | Set name, About, base64 JPEG photo or remove photo |
 | GET | `/api/v1/sessions/{id}/chats/{chat}/avatar` | Get a contact or group avatar |
 | GET, POST | `/api/v1/sessions/{id}/business/profile` | Business profile details and partial updates |
+| GET | `/api/v1/sessions/{id}/business/categories?query=...&locale=...` | Search business categories by name |
 | GET | `/api/v1/sessions/{id}/business/catalog`, `/business/collections` | Read catalog and collections, optional `after`, `limit` |
-| GET | `/api/v1/sessions/{id}/contacts`, `/contacts/lookup?recipient=...` | Recorded chat contacts and contact lookup |
+| GET | `/api/v1/sessions/{id}/contacts`, `/contacts/lookup?recipient=...`, `/contacts/blocklist` | Known contacts, contact lookup and blocklist |
+| POST | `/api/v1/sessions/{id}/contacts/save`, `/contacts/sync`, `/contacts/remove`, `/contacts/block`, `/contacts/unblock` | Save/update, request contact synchronization, remove, block or unblock a direct contact |
 | GET | `/api/v1/sessions/{id}/labels` | Labels, custom lists and memberships |
 | POST | `/api/v1/sessions/{id}/labels/create`, `/labels/{label_id}/update`, `/delete`, `/assign` | Manage labels and chat associations |
 | GET, POST | `/api/v1/sessions/{id}/privacy` | Read and update supported privacy settings |
+| POST | `/api/v1/sessions/{id}/privacy/disappearing` | Set default disappearing-message timer using `duration` in seconds |
 | POST | `/api/v1/sessions/{id}/chats/{chat}/actions` | Chat archive, pin, mute and read actions |
 | GET, POST | `/api/v1/sessions/{id}/groups` | List or create groups |
 | GET | `/api/v1/sessions/{id}/groups/{group}`, `/invite` | Group metadata and invite link |
 | POST | `/api/v1/sessions/{id}/groups/{group}/subject`, `/description`, `/participants`, `/leave`, `/invite/reset` | Group administration |
+| POST | `/api/v1/sessions/{id}/groups/join` | Join using an `invite` code or link |
+| POST | `/api/v1/sessions/{id}/groups/{group}/settings`, `/picture`, `/picture/remove` | Manage group permissions, timers and photo |
+| GET, POST | `/api/v1/sessions/{id}/groups/{group}/membership-requests` | List pending requests or approve/reject identified participants |
 
 Read-only examples using a session called `business`:
 

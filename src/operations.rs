@@ -68,6 +68,8 @@ pub struct OperationResult {
 pub struct PrivacySettingView {
     pub category: String,
     pub value: String,
+    /// Values this SDK can set safely for this specific privacy category.
+    pub allowed_values: Vec<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -140,6 +142,38 @@ impl From<PrivacyValueInput> for PrivacyValue {
 pub struct PrivacyInput {
     pub category: PrivacyCategoryInput,
     pub value: PrivacyValueInput,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DisappearingInput {
+    pub duration: u32,
+}
+
+pub(crate) fn validate_disappearing_duration(duration: u32) -> Result<()> {
+    if !matches!(duration, 0 | 86400 | 604800 | 7776000) {
+        return Err(invalid("Choose Off, 24 hours, 7 days or 90 days"));
+    }
+    Ok(())
+}
+
+pub async fn set_default_disappearing(
+    manager: &TransportManager,
+    id: &str,
+    input: DisappearingInput,
+) -> Result<OperationResult> {
+    validate_disappearing_duration(input.duration)?;
+    let client = manager.client_for(id).await?;
+    client
+        .set_default_disappearing_mode(input.duration)
+        .await
+        .map_err(|_| {
+            TransportError::new(
+                ErrorKind::Unavailable,
+                "WhatsApp did not confirm the default disappearing-message timer",
+            )
+        })?;
+    Ok(OperationResult { applied: true })
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -241,6 +275,16 @@ fn mutable_label<'a>(view: &'a ChatLabelsView, id: &str) -> Result<&'a ChatLabel
         ));
     }
     Ok(label)
+}
+
+/// A predefined Business label's definition is fixed, but its explicit chat
+/// associations are mutable. Automatic filters and the special Favorites and
+/// Meta AI lists need their own semantics and must not be treated as labels.
+pub(crate) fn label_can_assign(label: &ChatLabel) -> bool {
+    label.id != "__meta_ai_list__"
+        && ((label.is_custom() && !label.is_immutable.unwrap_or(false))
+            || label.list_type == Some(4)
+            || (matches!(label.list_type, None | Some(0)) && label.predefined_id.is_some()))
 }
 
 pub async fn create_label(
@@ -359,7 +403,14 @@ pub async fn assign_label(
     let labels = client.labels();
     let guard = labels.guard().map_err(app_state_error)?;
     let view = synced_view(&guard).await?;
-    mutable_label(&view, label_id)?;
+    let label = view
+        .label(label_id)
+        .ok_or_else(|| TransportError::new(ErrorKind::NotFound, "WhatsApp label was not found"))?;
+    if !label_can_assign(label) {
+        return Err(invalid(
+            "This label or automatic list does not support manual chat assignment",
+        ));
+    }
     // WhatsApp app-state label associations are indexed by the precise raw
     // JID. Match canonical identities for the UI but mutate the original
     // membership keys so a PN/LID pair cannot create duplicate labels.
@@ -420,9 +471,32 @@ pub async fn get_privacy(manager: &TransportManager, id: &str) -> Result<Privacy
         .map(|setting| PrivacySettingView {
             category: setting.category.as_str().to_owned(),
             value: setting.value.as_str().to_owned(),
+            allowed_values: allowed_privacy_values(&setting.category),
         })
         .collect();
     Ok(PrivacyView { settings })
+}
+
+fn allowed_privacy_values(category: &PrivacyCategory) -> Vec<String> {
+    if matches!(category, PrivacyCategory::Other(_)) {
+        return Vec::new();
+    }
+    // A ContactBlacklist update requires the current disallowed-list hash and
+    // addresses. The SDK's privacy fetch discards that data, so expose only
+    // the plain categories that can be updated without overwriting exclusions.
+    [
+        PrivacyValue::All,
+        PrivacyValue::Contacts,
+        PrivacyValue::None,
+        PrivacyValue::MatchLastSeen,
+        PrivacyValue::Known,
+        PrivacyValue::Off,
+        PrivacyValue::OnStandard,
+    ]
+    .iter()
+    .filter(|value| category.is_valid_value(value))
+    .map(|value| value.as_str().to_owned())
+    .collect()
 }
 
 pub async fn set_privacy(
@@ -513,5 +587,53 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn editable_privacy_values_are_category_specific_and_timers_bounded() {
+        assert_eq!(
+            allowed_privacy_values(&PrivacyCategory::ReadReceipts),
+            vec!["all", "none"]
+        );
+        assert_eq!(
+            allowed_privacy_values(&PrivacyCategory::Online),
+            vec!["all", "match_last_seen"]
+        );
+        assert_eq!(
+            allowed_privacy_values(&PrivacyCategory::Profile),
+            vec!["all", "contacts", "none"]
+        );
+        assert!(
+            allowed_privacy_values(&PrivacyCategory::Other("future_setting".to_owned())).is_empty()
+        );
+        for duration in [0, 86400, 604800, 7776000] {
+            assert!(validate_disappearing_duration(duration).is_ok());
+        }
+        assert!(validate_disappearing_duration(1).is_err());
+    }
+
+    #[test]
+    fn predefined_business_labels_allow_assignment_but_automatic_lists_do_not() {
+        let mut label = ChatLabel::new("7", "New Customer");
+        assert!(label_can_assign(&label));
+        label.is_immutable = Some(true);
+        assert!(!label_can_assign(&label));
+        label.predefined_id = Some(1);
+        label.list_type = Some(4);
+        assert!(label_can_assign(&label));
+        let view = ChatLabelsView::new(
+            whatsapp_rust::wacore::types::labels::ChatLabelsSyncState::Synced { version: 1 },
+            vec![label.clone()],
+            vec![],
+        );
+        assert!(mutable_label(&view, "7").is_err());
+        label.list_type = Some(3);
+        assert!(!label_can_assign(&label));
+        label.list_type = Some(2);
+        assert!(!label_can_assign(&label));
+        label.list_type = None;
+        assert!(label_can_assign(&label));
+        label.id = "__meta_ai_list__".to_owned();
+        assert!(!label_can_assign(&label));
     }
 }

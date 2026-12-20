@@ -110,6 +110,12 @@ pub struct RecipientQuery {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct BusinessCategoryQuery {
+    pub query: String,
+    pub locale: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct LabelAssignment {
     pub chat: String,
     pub assigned: bool,
@@ -129,6 +135,11 @@ pub struct GroupDescriptionInput {
 pub struct GroupParticipantsInput {
     pub action: groups::GroupParticipantAction,
     pub participants: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GroupJoinInput {
+    pub invite: String,
 }
 
 async fn get_settings(State(state): State<AppState>) -> Json<SettingsView> {
@@ -287,6 +298,64 @@ async fn reset_group_invite(
     ))
 }
 
+async fn set_group_setting(
+    State(state): State<AppState>,
+    Path((id, group)): Path<(String, String)>,
+    Json(input): Json<groups::GroupSettingInput>,
+) -> Result<Json<groups::GroupOperation>, ApiError> {
+    Ok(Json(
+        groups::set_group_setting(&state.transport, &id, &group, input).await?,
+    ))
+}
+
+async fn list_membership_requests(
+    State(state): State<AppState>,
+    Path((id, group)): Path<(String, String)>,
+) -> Result<Json<groups::GroupMembershipRequests>, ApiError> {
+    Ok(Json(
+        groups::list_membership_requests(&state.transport, &id, &group).await?,
+    ))
+}
+
+async fn resolve_membership_requests(
+    State(state): State<AppState>,
+    Path((id, group)): Path<(String, String)>,
+    Json(input): Json<groups::GroupMembershipInput>,
+) -> Result<Json<groups::GroupParticipantChanges>, ApiError> {
+    Ok(Json(
+        groups::resolve_membership_requests(&state.transport, &id, &group, input).await?,
+    ))
+}
+
+async fn join_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<GroupJoinInput>,
+) -> Result<Json<groups::GroupJoinResult>, ApiError> {
+    Ok(Json(
+        groups::join_group(&state.transport, &id, &input.invite).await?,
+    ))
+}
+
+async fn set_group_picture(
+    State(state): State<AppState>,
+    Path((id, group)): Path<(String, String)>,
+    Json(input): Json<PictureInput>,
+) -> Result<Json<groups::GroupOperation>, ApiError> {
+    Ok(Json(
+        groups::set_group_picture(&state.transport, &id, &group, input.decode()?).await?,
+    ))
+}
+
+async fn remove_group_picture(
+    State(state): State<AppState>,
+    Path((id, group)): Path<(String, String)>,
+) -> Result<Json<groups::GroupOperation>, ApiError> {
+    Ok(Json(
+        groups::remove_group_picture(&state.transport, &id, &group).await?,
+    ))
+}
+
 async fn list_catalog(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -314,6 +383,22 @@ async fn get_business_profile(
 ) -> Result<Json<account::BusinessProfileView>, ApiError> {
     Ok(Json(
         account::get_business_profile(&state.transport, &id).await?,
+    ))
+}
+
+async fn search_business_categories(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<BusinessCategoryQuery>,
+) -> Result<Json<account::BusinessCategorySearch>, ApiError> {
+    Ok(Json(
+        account::search_business_categories(
+            &state.transport,
+            &id,
+            &query.query,
+            query.locale.as_deref(),
+        )
+        .await?,
     ))
 }
 
@@ -352,6 +437,60 @@ async fn lookup_contact(
 ) -> Result<Json<account::ContactView>, ApiError> {
     Ok(Json(
         account::lookup_contact(&state.transport, &id, &query.recipient).await?,
+    ))
+}
+
+async fn save_contact(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<account::ContactSaveInput>,
+) -> Result<Json<account::OperationResult>, ApiError> {
+    Ok(Json(
+        account::save_contact(&state.transport, &id, input).await?,
+    ))
+}
+
+async fn remove_contact(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<RecipientQuery>,
+) -> Result<Json<account::OperationResult>, ApiError> {
+    Ok(Json(
+        account::remove_contact(&state.transport, &id, &input.recipient).await?,
+    ))
+}
+
+async fn get_blocklist(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<account::BlocklistView>, ApiError> {
+    Ok(Json(account::get_blocklist(&state.transport, &id).await?))
+}
+
+async fn sync_contacts(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<account::OperationResult>, ApiError> {
+    Ok(Json(account::sync_contacts(&state.transport, &id).await?))
+}
+
+async fn block_contact(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<RecipientQuery>,
+) -> Result<Json<account::OperationResult>, ApiError> {
+    Ok(Json(
+        account::set_contact_blocked(&state.transport, &id, &input.recipient, true).await?,
+    ))
+}
+
+async fn unblock_contact(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<RecipientQuery>,
+) -> Result<Json<account::OperationResult>, ApiError> {
+    Ok(Json(
+        account::set_contact_blocked(&state.transport, &id, &input.recipient, false).await?,
     ))
 }
 
@@ -425,6 +564,16 @@ async fn set_privacy(
     ))
 }
 
+async fn set_default_disappearing(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<operations::DisappearingInput>,
+) -> Result<Json<operations::OperationResult>, ApiError> {
+    Ok(Json(
+        operations::set_default_disappearing(&state.transport, &id, input).await?,
+    ))
+}
+
 async fn chat_action(
     State(state): State<AppState>,
     Path((id, chat)): Path<(String, String)>,
@@ -455,6 +604,23 @@ pub fn router() -> Router<AppState> {
             get(list_groups).post(create_group),
         )
         .route("/api/v1/sessions/{id}/groups/{group}", get(get_group))
+        .route("/api/v1/sessions/{id}/groups/join", post(join_group))
+        .route(
+            "/api/v1/sessions/{id}/groups/{group}/settings",
+            post(set_group_setting),
+        )
+        .route(
+            "/api/v1/sessions/{id}/groups/{group}/membership-requests",
+            get(list_membership_requests).post(resolve_membership_requests),
+        )
+        .route(
+            "/api/v1/sessions/{id}/groups/{group}/picture",
+            post(set_group_picture).layer(DefaultBodyLimit::max(MAX_IMAGE_JSON_BYTES)),
+        )
+        .route(
+            "/api/v1/sessions/{id}/groups/{group}/picture/remove",
+            post(remove_group_picture),
+        )
         .route(
             "/api/v1/sessions/{id}/groups/{group}/subject",
             post(set_group_subject),
@@ -488,12 +654,31 @@ pub fn router() -> Router<AppState> {
             "/api/v1/sessions/{id}/business/profile",
             get(get_business_profile).post(update_business_profile),
         )
+        .route(
+            "/api/v1/sessions/{id}/business/categories",
+            get(search_business_categories),
+        )
         .route("/api/v1/sessions/{id}/contacts", get(list_contacts))
         .route(
             "/api/v1/sessions/{id}/chats/{chat}/avatar",
             get(get_chat_avatar),
         )
         .route("/api/v1/sessions/{id}/contacts/lookup", get(lookup_contact))
+        .route("/api/v1/sessions/{id}/contacts/save", post(save_contact))
+        .route("/api/v1/sessions/{id}/contacts/sync", post(sync_contacts))
+        .route(
+            "/api/v1/sessions/{id}/contacts/remove",
+            post(remove_contact),
+        )
+        .route(
+            "/api/v1/sessions/{id}/contacts/blocklist",
+            get(get_blocklist),
+        )
+        .route("/api/v1/sessions/{id}/contacts/block", post(block_contact))
+        .route(
+            "/api/v1/sessions/{id}/contacts/unblock",
+            post(unblock_contact),
+        )
         .route("/api/v1/sessions/{id}/labels", get(list_labels))
         .route("/api/v1/sessions/{id}/labels/create", post(create_label))
         .route(
@@ -511,6 +696,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/sessions/{id}/privacy",
             get(get_privacy).post(set_privacy),
+        )
+        .route(
+            "/api/v1/sessions/{id}/privacy/disappearing",
+            post(set_default_disappearing),
         )
         .route(
             "/api/v1/sessions/{id}/chats/{chat}/actions",
