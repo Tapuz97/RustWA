@@ -10,6 +10,8 @@ import { Field, FieldLabel } from "@/components/ui/field";
 import { Empty, ErrorNote, Loading, PersonAvatar, Status } from "@/components/common";
 import { ChatAvatar } from "@/components/chat-avatar";
 import { PairDialog } from "@/components/pairing";
+import { PhoneNumberField, normalizedPhone } from "@/components/phone-number-field";
+import { isPossiblePhoneNumber } from "react-phone-number-input";
 import { SettingsView } from "@/components/settings";
 import { connected, humanJid, mcpUrl, nameOf, recipient, request, sessionPath, timestamp, type Chat, type Health, type Message, type Session } from "@/api";
 import logo from "../../brand/rustwa-mark.svg?inline";
@@ -24,9 +26,35 @@ function ApiDialog({open,onOpenChange}:{open:boolean;onOpenChange:(o:boolean)=>v
 }
 
 function NewChatDialog({open,onOpenChange,onSelect}:{open:boolean;onOpenChange:(open:boolean)=>void;onSelect:(jid:string)=>void}){
-  const [value,setValue]=useState("");const [error,setError]=useState("");useEffect(()=>{if(open){setValue("");setError("");}},[open]);
-  function submit(e:FormEvent){e.preventDefault();const v=recipient(value);const digits=v.replace(/^\+/,"");const jid=v.includes("@")?v:/^\d{6,15}$/.test(digits)?`${digits}@s.whatsapp.net`:"";if(!jid||!/@(?:s\.whatsapp\.net|lid|g\.us)$/.test(jid)){setError("Enter an international phone number or a direct/group chat JID");return;}onSelect(jid);onOpenChange(false);}
-  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent><DialogHeader><DialogTitle>New conversation</DialogTitle><DialogDescription>Enter an international phone number or chat JID.</DialogDescription></DialogHeader><form className="flex flex-col gap-4" onSubmit={submit}><Field><FieldLabel htmlFor="recipient">Recipient</FieldLabel><Input id="recipient" value={value} required onChange={e=>setValue(e.target.value)} placeholder="+1 555 0100"/></Field><ErrorNote message={error}/><DialogFooter><Button type="button" variant="outline" onClick={()=>onOpenChange(false)}>Cancel</Button><Button type="submit">Open conversation</Button></DialogFooter></form></DialogContent></Dialog>;
+  const [phone,setPhone]=useState("");
+  const [value,setValue]=useState("");
+  const [useJid,setUseJid]=useState(false);
+  const [error,setError]=useState("");
+  useEffect(()=>{if(open){setPhone("");setValue("");setUseJid(false);setError("");}},[open]);
+  function submit(e:FormEvent){
+    e.preventDefault();
+    const number=normalizedPhone(phone);
+    const jid=useJid?recipient(value):isPossiblePhoneNumber(number)?`${number.slice(1)}@s.whatsapp.net`:"";
+    if(!jid||!/@(?:s\.whatsapp\.net|lid|g\.us)$/.test(jid)){
+      setError(useJid?"Enter a direct or group chat JID":"Enter a valid phone number");return;
+    }
+    onSelect(jid);onOpenChange(false);
+  }
+  return <Dialog open={open} onOpenChange={onOpenChange}>
+    <DialogContent><DialogHeader><DialogTitle>New conversation</DialogTitle><DialogDescription>Enter the recipient’s phone number or chat JID.</DialogDescription></DialogHeader>
+      <form className="flex flex-col gap-4" onSubmit={submit}>
+        <Field data-invalid={!!error}>
+          <div className="flex items-center justify-between gap-2">
+            <FieldLabel htmlFor="recipient">{useJid?"Chat JID":"Recipient"}</FieldLabel>
+            <Button variant="link" size="xs" type="button" className="h-auto px-0" onClick={()=>{setUseJid(!useJid);setError("");}}>{useJid?"Use phone number":"Use chat JID"}</Button>
+          </div>
+          {useJid?<Input id="recipient" value={value} required onChange={e=>setValue(e.target.value)} placeholder="123456789@g.us" aria-invalid={!!error}/>:
+            <PhoneNumberField id="recipient" value={phone} required invalid={!!error} onChange={setPhone}/>}
+        </Field>
+        <ErrorNote message={error}/><DialogFooter><Button type="button" variant="outline" onClick={()=>onOpenChange(false)}>Cancel</Button><Button type="submit">Open conversation</Button></DialogFooter>
+      </form>
+    </DialogContent>
+  </Dialog>;
 }
 
 function ChatActions({open,onOpenChange,session,chat,refresh}:{open:boolean;onOpenChange:(o:boolean)=>void;session:string;chat:string;refresh:()=>void}){

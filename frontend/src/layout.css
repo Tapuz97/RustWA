@@ -115,9 +115,22 @@
 .tool-list {display:flex;flex-wrap:wrap;gap:6px;}
 .tool-list code {border-radius:4px;background:var(--muted);font-size:12px;padding:4px 6px;}
 .chat-avatar {width:40px;height:40px;flex:none;display:inline-flex;}
-.PhoneInput {height:36px;gap:8px;border:1px solid var(--border);border-radius:6px;padding:0 10px;background:white;}
+.PhoneInput {height:42px;gap:0;border:1px solid var(--border);border-radius:6px;background:var(--card);}
 .PhoneInput:focus-within {outline:2px solid var(--ring);outline-offset:1px;}
-.PhoneInputInput {height:100%;min-width:0;border:0;outline:none;background:transparent;font:inherit;}
+.PhoneInputInput {height:100%;min-width:0;flex:1;border:0;outline:none;background:transparent;font:inherit;padding:0 10px;}
+.PhoneInputInput[aria-invalid=true] {color:var(--destructive);}
+.PhoneInput .phone-country-trigger {height:100%;gap:7px;border-radius:5px 0 0 5px;border-right:1px solid var(--border);padding-inline:10px;background:var(--muted);}
+.phone-country-flag {width:20px;height:15px;display:inline-flex;justify-content:center;align-items:center;flex:none;overflow:hidden;border-radius:2px;}
+.phone-country-flag svg,.phone-country-flag img {width:100%!important;height:100%!important;object-fit:contain;}
+.phone-country-popover {width:min(320px,calc(100vw - 3rem));}
+.phone-country-search {display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--border);color:var(--muted-foreground);}
+.phone-country-search svg {width:16px;height:16px;flex:none;}
+.phone-country-search input {width:100%;min-width:0;outline:none;background:transparent;color:var(--foreground);}
+.phone-country-list {max-height:min(260px,calc(var(--radix-popover-content-available-height,320px) - 45px));min-height:42px;overflow-y:auto;padding:4px;overscroll-behavior:contain;}
+.phone-country-option {display:flex;align-items:center;gap:9px;padding:9px 10px;min-height:38px;border-radius:4px;cursor:pointer;font-size:13px;}
+.phone-country-option[data-selected=true] {background:var(--accent);}
+.phone-country-check {margin-left:auto;width:15px;height:15px;flex:none;color:var(--primary);}
+.phone-country-empty {padding:12px;font-size:13px;color:var(--muted-foreground);}
 @media(max-width:1000px) {
   .workspace {grid-template-columns:220px minmax(210px,280px) minmax(0,1fr);}
   .app-header {gap:16px;padding:0 16px;}
