@@ -4,7 +4,7 @@
 
 RustWA is a self-hosted WhatsApp linked-device gateway written in Rust. One service provides a browser dashboard, a REST API, and a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for AI agents.
 
-The browser includes messaging, account management and deployment settings. The [capability matrix](docs/capabilities.md) lists the implemented operations and protocol limits.
+The browser includes messaging, account management and deployment settings. For Codex, install the [RustWA AI plugin](https://github.com/Tapuz97/RustWA-plugin) on the computer running the agent. The plugin connects to this server through its scoped MCP endpoint. The [capability matrix](docs/capabilities.md) lists the implemented operations and protocol limits.
 
 RustWA uses [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) to connect an existing WhatsApp account as a companion device. The account owner approves linking from their phone. This transport works independently of the Meta Cloud API.
 
@@ -47,7 +47,7 @@ The `rustwa` executable is produced in `target/debug/` (`rustwa.exe` on Windows)
 
 1. Open the dashboard at <http://127.0.0.1:18093/>.
 2. Create a device session named `business` or another identifier of your choice.
-3. Open WhatsApp on the account owner's phone and choose **Linked devices → Link a device**. Scan the QR displayed by RustWA. For phone-code pairing, choose the phone-number method in the dashboard and follow the phone's prompts.
+3. Open WhatsApp on the account owner's phone and choose **Linked devices ג†’ Link a device**. Scan the QR displayed by RustWA. For phone-code pairing, choose the phone-number method in the dashboard and follow the phone's prompts.
 4. Wait for the session to report `connected`. The dashboard, API and MCP use the same session and recorded messages.
 
 Treat pairing QR codes, phone pairing codes, session databases and synchronized messages as private. RustWA stores linked sessions and message records across service restarts when its state directory or Docker volume is preserved.
@@ -73,6 +73,72 @@ ssh -N -L 18093:127.0.0.1:18093 my-server
 ```
 
 Replace `my-server` with your SSH host or alias. If the local port is occupied, choose another local port and use that port consistently when configuring the browser, REST client and MCP client. For an agent already running on the RustWA host, use the loopback endpoint directly.
+
+### Account keys and the RustWA plugin
+
+The [plugin repository](https://github.com/Tapuz97/RustWA-plugin) contains the client, skills and installation instructions. This repository provides the dashboard, authentication and API endpoints the plugin uses.
+
+**Browser sign-in** is optional and independent of your hosting provider. Configure the server with an HTTPS agent base URL such as `https://example.org/rustwa` and a private file for login users. The file is created when you add the first user. With Docker Compose, use:
+
+```sh
+RUSTWA_AGENT_URL=https://example.org/rustwa RUSTWA_LOGIN_FILE=/data/login-users.json docker compose up -d
+```
+
+Publish only the agent listener on port 18095 through your HTTPS reverse proxy. Strip the external prefix, preserve the browser Origin and Cookie headers for the sign-in form, and pass the Authorization and MCP headers for agent requests. The login URL defaults to the agent base URL plus `/agent/login`. You can set `RUSTWA_LOGIN_URL` to a different absolute login URL if its base also serves the agent endpoints. Keep the administrator interface on port 18093 private.
+
+In **Settings ג†’ Deployment ג†’ Plugin logins**, create a username and password. Assign one or more linked WhatsApp accounts and choose read-only or send access for each. Give the user the login URL. The RustWA plugin opens the server sign-in page and exchanges a short-lived authorization code for a separate credential for each approved account. A change to the user's permissions or password revokes their existing connections. To disconnect a single client, revoke the connection under its account. Manual keys have their own lifecycle.
+
+The operator can also provision a user with the server stopped. With `RUSTWA_DATA_DIR` and `RUSTWA_LOGIN_FILE` set to the same locations as the service, run `python3 -c 'import getpass; print(getpass.getpass())' | rustwa login-user alice business`. To give that login another account, run `rustwa login-user alice team --allow-send </dev/null`. The second command preserves the password. Use `--allow-send` only for accounts authorized to send.
+
+| Agent path | Method | Access |
+| --- | --- | --- |
+| `/agent/login` | GET, POST | Browser sign-in and approval |
+| `/agent/login/token` | POST | One-time code exchange |
+| `/agent/login/revoke` | POST | Revoke the calling connection's account key |
+| `/agent/api/v1/accounts` | GET | Account label, status and send permission for this key |
+| `/agent/mcp`, `/agent/api/v1/session`, `/agent/api/v1/chats`, `/agent/api/v1/messages` | See below | Bearer key |
+
+**Manual keys**
+
+Open **Settings ג†’ Deployment ג†’ Agent keys** in the private RustWA interface. Generate a read-only key for the selected account, reveal it when needed, change send permissions, rotate it or revoke it. Each account has one manual key. Rotation and revocation invalidate the previous manual key immediately. The last-use timestamp resets on restart. Keep the data directory private because manual keys can be recovered from it.
+
+Install the [RustWA plugin](https://github.com/Tapuz97/RustWA-plugin#install) on the computer running Codex. It includes a browser sign-in form, a stdio MCP bridge and skills. A cloud assistant using a connected computer needs that computer to reach the server. A bearer key grants account access after the network connection succeeds.
+
+For a separate listener serving scoped agent and login paths, set `RUSTWA_AGENT_ADDRESS=127.0.0.1:18095` and `RUSTWA_AGENT_URL` to the client-facing base URL displayed in settings. In Docker use `RUSTWA_AGENT_ADDRESS=0.0.0.0:18095` with `-p 127.0.0.1:18095:18095`. For [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve), run `tailscale serve --bg --tcp 18095 tcp://127.0.0.1:18095` and use `http://<tailnet-ip>:18095` over the encrypted tailnet for manual keys. For browser sign-in or internet access terminate HTTPS on a dedicated host forwarding to this listener.
+
+For unattended provisioning only, these variables seed the first key when `agent-keys.json` does not exist. The persisted key file takes precedence on subsequent starts, including after revocation. Keep the file and any bootstrap credentials outside source control.
+
+```dotenv
+RUSTWA_AGENT_SESSION=business
+RUSTWA_AGENT_BEARER_TOKEN=<64 hex characters generated with openssl rand -hex 32>
+RUSTWA_AGENT_ALLOW_SEND=false
+```
+
+Replace `business` with an existing session ID. Revoke keys from the dashboard to disable access. The separate listener never serves key management, the dashboard or the full local MCP server.
+
+**For a hosted agent**, preserve paths, the `Authorization` header and MCP headers. Use the advertised `RUSTWA_AGENT_URL` authority or a loopback Host header upstream. Set `RUSTWA_AGENT_INTERNAL_HOST` to a second trusted authority such as `100.64.0.10:18095` if the private network also needs direct MCP access. Avoid logging credentials. Only the scoped listener should be reachable from the external proxy.
+
+Example [Codex MCP configuration](https://developers.openai.com/codex/mcp) for a remote agent. Substitute your HTTPS hostname and supply the token in the agent process environment.
+
+```toml
+[mcp_servers.rustwa_agent]
+url = "https://agent.example.com/agent/mcp"
+bearer_token_env_var = "RUSTWA_AGENT_BEARER_TOKEN"
+
+[mcp_servers.rustwa_agent.tools.send_message]
+approval_mode = "prompt"
+```
+
+The scoped MCP service provides `get_session`, `list_chats`, `list_messages` and, when enabled, `send_message`. The server selects the account. Use `list_messages` with optional `chat` and `limit` or `send_message` with `recipient` and `text`. The tool interface never exposes pairing credentials or account management.
+
+The matching REST routes accept `Authorization: Bearer <token>` on each request. Missing and invalid tokens return HTTP 401.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/agent/api/v1/session` | Assigned session ID and connection status |
+| GET | `/agent/api/v1/chats` | Recorded conversations |
+| GET | `/agent/api/v1/messages?chat=ג€¦&limit=ג€¦` | Recorded messages, with optional filters |
+| POST | `/agent/api/v1/messages` | Send `{"recipient":"ג€¦","text":"ג€¦"}` only if enabled |
 
 ### Codex (CLI, IDE extension or local desktop environment)
 
@@ -164,7 +230,7 @@ Use the executable's actual absolute path (`rustwa.exe` on Windows). For stdio-o
 | `send_message` | `id`, `recipient`, `text` | Send a real text message to an international phone number or chat JID |
 | `get_settings`, `update_settings` | `instance_name`, `public_url`, optional `preferred_bind_address` and `default_country` on update | Read/update deployment settings |
 | `rename_session` | `id`, `name` | Change the local account display name, preserving the session ID |
-| `get_profile`, `set_profile_name`, `set_profile_about` | `id`, plus `name` or `about` for writes | Manage the account's WhatsApp profile |
+| `get_profile`, `set_profile_name`, `set_profile_about` | `id`, plus `name` or `about` for writes | Read the profile and update the WhatsApp push name or About |
 | `set_profile_picture`, `remove_profile_picture` | `id`, `jpeg_base64` for upload | Change or remove the account photo |
 | `get_chat_avatar` | `id`, `chat` | Read a contact or group's avatar URL where permitted |
 | `list_contacts`, `lookup_contact` | `id`, `recipient` for lookup | Synchronized known contacts and direct contact lookup |
@@ -245,7 +311,7 @@ The REST API and browser client are served on the same port as MCP.
 | GET, POST | `/api/v1/settings` | Deployment settings and effective listener info |
 | POST | `/api/v1/sessions/{id}/rename` | Rename the account display name with JSON `name` |
 | GET | `/api/v1/sessions/{id}/profile` | Own WhatsApp profile |
-| POST | `/api/v1/sessions/{id}/profile/name`, `/profile/about`, `/profile/picture`, `/profile/picture/remove` | Set name, About, base64 JPEG photo or remove photo |
+| POST | `/api/v1/sessions/{id}/profile/name`, `/profile/about`, `/profile/picture`, `/profile/picture/remove` | Set push name, About, base64 JPEG photo or remove photo |
 | GET | `/api/v1/sessions/{id}/chats/{chat}/avatar` | Get a contact or group avatar |
 | GET, POST | `/api/v1/sessions/{id}/business/profile` | Business profile details and partial updates |
 | GET | `/api/v1/sessions/{id}/business/categories?query=...&locale=...` | Search business categories by name |
@@ -265,6 +331,10 @@ The REST API and browser client are served on the same port as MCP.
 | POST | `/api/v1/sessions/{id}/groups/join` | Join using an `invite` code or link |
 | POST | `/api/v1/sessions/{id}/groups/{group}/settings`, `/picture`, `/picture/remove` | Manage group permissions, timers and photo |
 | GET, POST | `/api/v1/sessions/{id}/groups/{group}/membership-requests` | List pending requests or approve/reject identified participants |
+
+The local account label (`display_name`), WhatsApp push name (`name`) and business name (`business_name`) are separate. `get_profile` and `GET /api/v1/sessions/{id}/profile` return the linked account's push name and the business name when WhatsApp provides it. Change the public business name in WhatsApp Business on the primary phone, then refresh the profile. The linked-device SDK supports push name updates only. Business profile updates reject unknown fields, including name changes.
+
+For About, `get_profile` and `GET /api/v1/sessions/{id}/profile` report the origin in `about_source`. The current WhatsApp field is `text_status`. When it is unavailable, RustWA shows the last accepted edit for that account (`last_saved`) or older WhatsApp text (`legacy_status`) if available. A `sync_pending` write means WhatsApp accepted the change but the current field could not yet be verified.
 
 Read-only examples using a session called `business`:
 
@@ -287,7 +357,7 @@ For sending, POST the following JSON to `/api/v1/sessions/business/messages`, re
 - Direct and group text messaging, incoming and outgoing message records, history synchronization provided by the linked-device transport, and delivery/read receipt events.
 - Verified linked-device identity mappings unify phone-number and LID chat aliases while retaining the original journal records.
 - Recipient/contact avatars, a shadcn browser client, deployment settings and account management.
-- **Settings → Deployment → Default region** starts on **Automatic**, which uses the browser time zone and language preferences to choose a phone prefix. Select a country to set a shared starting prefix for all accounts. Users can still choose another country in each phone field.
+- **Settings ג†’ Deployment ג†’ Default region** starts on **Automatic**, which uses the browser time zone and language preferences to choose a phone prefix. Select a country to set a shared starting prefix for all accounts. Users can still choose another country in each phone field.
 - To set the region through `POST /api/v1/settings` or `update_settings`, include `"default_country": "IL"` for Israel (+972). Use `null` to restore automatic detection or omit the field to keep the current setting.
 - WhatsApp profile, business profile, read-only product catalogs and collections, privacy, custom lists, labels, chat actions and group administration.
 - See the [capability matrix](docs/capabilities.md) for the remaining feature groups and linked-device limitations.

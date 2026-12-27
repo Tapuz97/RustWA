@@ -336,7 +336,7 @@ fn valid_url_host(host: &str) -> bool {
         })
 }
 
-fn write_atomic(path: &Path, settings: &Settings) -> Result<()> {
+pub(super) fn write_atomic(path: &Path, settings: &impl Serialize) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| SettingsError::internal("Settings storage is unavailable"))?;

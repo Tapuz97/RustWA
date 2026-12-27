@@ -8,6 +8,10 @@ use whatsapp_rust::prelude::Client;
 use whatsapp_rust::wacore::iq::business::BusinessProfileUpdateSpec;
 use whatsapp_rust::wacore::iq::contacts::ProfilePictureError;
 use whatsapp_rust::wacore::iq::mex_operations::biz_get_categories;
+use whatsapp_rust::wacore::iq::usync::{
+    UsyncContext, UsyncMode, UsyncOutcome, UsyncProtocol, UsyncProtocolKind, UsyncProtocolResult,
+    UsyncQuery, UsyncQuerySpec, UsyncResponse, UsyncUser,
+};
 use whatsapp_rust::{
     BlockingError, BusinessError, BusinessHourMode, BusinessHoursConfig, BusinessHoursUpdate,
     BusinessProfileUpdate, CatalogOptions, ChatLabelsSyncState, CollectionOptions, ContactError,
@@ -58,9 +62,13 @@ fn own_jid(client: &Client) -> Result<Jid> {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AccountProfile {
     pub jid: String,
+    /// WhatsApp push name, independent of the business profile and local label.
     pub name: String,
+    /// Business name returned by WhatsApp, when available for this account.
+    pub business_name: Option<String>,
     pub about: Option<String>,
     pub about_status: String,
+    pub about_source: &'static str,
     pub picture_url: Option<String>,
     pub picture_status: String,
     pub is_business: Option<bool>,
@@ -192,46 +200,105 @@ async fn own_picture(client: &Client, jid: &Jid) -> ChatAvatar {
     picture_result(preview)
 }
 
-/// Locally stored display name plus online profile information. Network or
+/// The SDK's get_user_info only reads the legacy status field. WhatsApp Web
+/// writes text_status, which can differ from that field after an update.
+fn text_status(response: &UsyncResponse, account: &Jid) -> Option<Option<String>> {
+    let user = response
+        .users
+        .iter()
+        .find(|user| user.id.as_ref() == Some(account) || user.pn_jid.as_ref() == Some(account))?;
+    match user.protocol(UsyncProtocolKind::TextStatus) {
+        Some(UsyncProtocolResult::TextStatus(UsyncOutcome::Value(value))) => {
+            Some(value.text.as_deref().map(str::to_owned))
+        }
+        _ => None,
+    }
+}
+
+async fn own_text_status(client: &Client, account: &Jid) -> Option<Option<String>> {
+    let identity = client
+        .lid()
+        .map(|id| id.to_non_ad())
+        .unwrap_or_else(|| account.clone());
+    let mut user = UsyncUser::from_jid(identity.clone());
+    if identity != *account && account.is_pn() {
+        user = user.with_pn_jid(account.clone());
+    }
+    let query = UsyncQuery::new(
+        UsyncMode::Full,
+        UsyncContext::Interactive,
+        vec![UsyncProtocol::TextStatus],
+        vec![user],
+    )
+    .ok()?;
+    let spec = UsyncQuerySpec::new(query, client.generate_message_id().to_string()).ok()?;
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), client.execute(spec))
+        .await
+        .ok()?
+        .ok()?;
+    text_status(&response, &identity).or_else(|| text_status(&response, account))
+}
+
+/// Locally stored push name plus online profile information. Network or
 /// privacy limitations are reported independently so a missing value isn't
 /// confused with an empty profile field.
 pub async fn get_profile(manager: &TransportManager, id: &str) -> Result<AccountProfile> {
+    let store = manager.about_store(id).await?;
     let client = manager.client_for(id).await?;
     let jid = own_jid(&client)?;
     let contacts = client.contacts();
-    let requested = [jid.clone()];
-    let (info, picture) = tokio::join!(
+    let account = jid.to_non_ad();
+    let requested = [account.clone()];
+    let (info, picture, current_about) = tokio::join!(
         contacts.get_user_info(&requested),
         own_picture(&client, &jid),
+        own_text_status(&client, &account),
     );
     let info = info.ok().and_then(|mut values| {
-        values.remove(&jid).or_else(|| {
+        values.remove(&account).or_else(|| {
             (values.len() == 1)
                 .then(|| values.into_values().next())
                 .flatten()
         })
     });
-    let (about, about_status, is_business) = match info {
-        Some(info) => (
-            info.status,
-            if info.status_error.is_some() {
-                "unavailable"
-            } else {
-                "available"
-            },
-            if info.business_error.is_none() {
-                Some(info.is_business)
-            } else {
-                None
-            },
-        ),
-        None => (None, "unavailable", None),
+    let is_business = info
+        .as_ref()
+        .and_then(|info| info.business_error.is_none().then_some(info.is_business));
+    let business_name = info
+        .as_ref()
+        .filter(|_| is_business == Some(true))
+        .and_then(|info| info.verified_name.as_ref())
+        .and_then(|verified| verified.name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let (about, about_source) = match (current_about, store.last(&account)) {
+        (Some(value), _) => (value, "text_status"),
+        (None, Some(saved)) => (saved, "last_saved"),
+        (None, None) => match info.filter(|info| info.status_error.is_none()) {
+            Some(info)
+                if info
+                    .status
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty()) =>
+            {
+                (info.status, "legacy_status")
+            }
+            _ => (None, "unavailable"),
+        },
+    };
+    let about_status = if about_source == "unavailable" {
+        "unavailable"
+    } else {
+        "available"
     };
     Ok(AccountProfile {
         jid: jid.to_string(),
         name: client.push_name(),
+        business_name,
         about,
         about_status: about_status.into(),
+        about_source,
         picture_url: picture.url,
         picture_status: picture.status,
         is_business,
@@ -245,14 +312,14 @@ pub async fn set_profile_name(
 ) -> Result<OperationResult> {
     let name = name.trim();
     if name.is_empty() || name.len() > 256 {
-        return Err(invalid("Profile name must contain 1–256 bytes"));
+        return Err(invalid("WhatsApp push name must contain 1–256 bytes"));
     }
     let client = manager.client_for(id).await?;
     let outcome = client
         .profile()
         .set_push_name(name)
         .await
-        .map_err(|_| unavailable("WhatsApp could not update the profile name"))?;
+        .map_err(|_| unavailable("WhatsApp could not update the push name"))?;
     let status = match outcome {
         PushNameOutcome::Synced => "ok",
         PushNameOutcome::SyncPending { .. } => "sync_pending",
@@ -272,7 +339,9 @@ pub async fn set_profile_about(
     if text.is_some_and(|text| text.len() > 1024) {
         return Err(invalid("Profile About must contain at most 1024 bytes"));
     }
+    let mut store = manager.about_store(id).await?;
     let client = manager.client_for(id).await?;
+    let account = own_jid(&client)?.to_non_ad();
     let profile = client.profile();
     let result = match text {
         Some(text) => {
@@ -283,7 +352,24 @@ pub async fn set_profile_about(
         None => profile.clear_text_status().await,
     };
     result.map_err(|_| unavailable("WhatsApp could not update the profile About"))?;
-    Ok(success())
+    // The server acknowledged the mutation. A local write failure must not
+    // turn that acknowledgment into a failed request that invites a retry.
+    let _ = store.record(&account, text).await;
+    let current = own_text_status(&client, &account).await;
+    Ok(about_write_result(
+        text,
+        current.as_ref().map(|value| value.as_deref()),
+    ))
+}
+
+fn about_write_result(requested: Option<&str>, current: Option<Option<&str>>) -> OperationResult {
+    if current == Some(requested) {
+        success()
+    } else {
+        OperationResult {
+            status: "sync_pending".into(),
+        }
+    }
 }
 
 pub async fn set_profile_picture(
@@ -550,6 +636,7 @@ pub struct BusinessHoursInput {
 /// A delta: absent fields remain unchanged, while an explicitly empty string
 /// or supported list clears that field according to the SDK's mutation contract.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BusinessProfileInput {
     pub description: Option<String>,
     pub address: Option<String>,
@@ -1305,6 +1392,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modern_about_distinguishes_cleared_missing_and_unrelated_status() {
+        let account = Jid::pn("12025550101");
+        let response = |protocols: serde_json::Value| {
+            serde_json::from_value::<UsyncResponse>(serde_json::json!({
+                "protocol_states": [],
+                "users": [{"id": account, "protocols": protocols}]
+            }))
+            .unwrap()
+        };
+        let profile = response(serde_json::json!([
+            {"type":"text_status","data":{"type":"value","data":{"text":"Hello"}}}
+        ]));
+        assert_eq!(text_status(&profile, &account), Some(Some("Hello".into())));
+        assert_eq!(text_status(&profile, &Jid::pn("12025550102")), None);
+        let cleared = response(serde_json::json!([
+            {"type":"text_status","data":{"type":"value","data":{}}}
+        ]));
+        assert_eq!(text_status(&cleared, &account), Some(None));
+        assert_eq!(
+            text_status(&response(serde_json::json!([])), &account),
+            None
+        );
+    }
+
+    #[test]
+    fn about_write_requires_matching_readback() {
+        assert_eq!(
+            about_write_result(Some("new"), Some(Some("new"))).status,
+            "ok"
+        );
+        assert_eq!(about_write_result(None, Some(None)).status, "ok");
+        assert_eq!(
+            about_write_result(Some("new"), Some(Some("old"))).status,
+            "sync_pending"
+        );
+        assert_eq!(about_write_result(None, None).status, "sync_pending");
+    }
+
+    #[test]
     fn own_photo_preview_fallback_is_limited_to_missing_or_unsupported_images() {
         assert!(can_try_preview(&Ok(ProfilePictureLookup::NotFound)));
         assert!(!can_try_preview(&Ok(ProfilePictureLookup::NotAuthorized)));
@@ -1401,6 +1527,15 @@ mod tests {
         assert!(catalog_limit(Some(0), None).is_err());
         assert!(catalog_limit(Some(51), None).is_err());
         assert!(catalog_limit(None, Some("")).is_err());
+    }
+
+    #[test]
+    fn business_profile_rejects_unsupported_name_changes_before_any_write() {
+        for field in ["name", "business_name", "display_name"] {
+            let mut input = serde_json::json!({"description": "Updated"});
+            input[field] = serde_json::json!("Marty");
+            assert!(serde_json::from_value::<BusinessProfileInput>(input).is_err());
+        }
     }
 
     #[test]

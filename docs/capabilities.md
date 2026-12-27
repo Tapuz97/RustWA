@@ -8,7 +8,7 @@ RustWA is building a linked-device operator console with the same account operat
 | --- | --- | --- |
 | Deployment | Instance name, advertised browser URL, preferred native loopback listener, effective bind address and private MCP URL | Implemented |
 | Linked accounts | Persistent sessions, QR/code pairing, local display names, connect/disconnect | Implemented |
-| Own profile | Read profile, change display name, About and JPEG profile photo | Implemented |
+| Own profile | Read push name and available business name, change push name, About and JPEG profile photo. Edit the business name in WhatsApp Business on the primary phone. | Implemented |
 | Business profile | Read and update supported profile fields and opening hours, search business categories when available, or supply verified category IDs | Implemented |
 | Business catalog | Paginated product and collection retrieval, create/edit/delete products, JPEG product images | Product operations implemented; collections read access |
 | Business labels and lists | Read sync state, create/update/delete editable labels and custom lists, assign/unassign chats | Implemented |

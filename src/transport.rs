@@ -99,7 +99,7 @@ fn timestamp() -> u64 {
     whatsapp_rust::time::now_secs_u64()
 }
 
-fn validate_id(id: &str) -> Result<()> {
+pub(crate) fn validate_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.len() > 64
         || !id.as_bytes()[0].is_ascii_alphanumeric()
@@ -520,12 +520,57 @@ impl ContactProjection {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct SavedAbout {
+    owner: String,
+    text: Option<String>,
+}
+
+pub(crate) struct AboutStore {
+    path: PathBuf,
+    last: Option<SavedAbout>,
+}
+
+impl AboutStore {
+    async fn open(path: PathBuf) -> Self {
+        let last = fs::read(&path)
+            .await
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok());
+        Self { path, last }
+    }
+
+    pub(crate) fn last(&self, owner: &Jid) -> Option<Option<String>> {
+        self.last
+            .as_ref()
+            .filter(|saved| saved.owner == owner.to_non_ad_string())
+            .map(|saved| saved.text.clone())
+    }
+
+    pub(crate) async fn record(&mut self, owner: &Jid, text: Option<&str>) -> Result<()> {
+        let saved = SavedAbout {
+            owner: owner.to_non_ad_string(),
+            text: text.map(str::to_owned),
+        };
+        let data = serde_json::to_vec(&saved).map_err(|_| storage_error())?;
+        self.last = Some(saved);
+        let temporary = self.path.with_extension("json.tmp");
+        fs::write(&temporary, data)
+            .await
+            .map_err(|_| storage_error())?;
+        fs::rename(temporary, &self.path)
+            .await
+            .map_err(|_| storage_error())
+    }
+}
+
 struct Session {
     directory: PathBuf,
     info: RwLock<SessionInfo>,
     journal: Mutex<Journal>,
     aliases: Mutex<AliasCache>,
     contacts: Mutex<ContactProjection>,
+    about: Arc<Mutex<AboutStore>>,
     contact_sync: Arc<Mutex<()>>,
     catalog_gate: Arc<Mutex<()>>,
     catalog_epoch: Arc<AtomicU64>,
@@ -538,6 +583,7 @@ impl Session {
         let journal = Journal::open(&directory.join("messages.jsonl")).await?;
         let aliases = ConversationAliases::load(&directory.join("conversation-aliases.json")).await;
         let contacts = ContactProjection::load(&directory.join("synced-contacts.json")).await;
+        let about = AboutStore::open(directory.join("last-saved-about.json")).await;
         Ok(Arc::new(Self {
             directory,
             info: RwLock::new(SessionInfo {
@@ -556,6 +602,7 @@ impl Session {
                 refreshed: None,
             }),
             contacts: Mutex::new(contacts),
+            about: Arc::new(Mutex::new(about)),
             contact_sync: Arc::new(Mutex::new(())),
             catalog_gate: Arc::new(Mutex::new(())),
             catalog_epoch: Arc::new(AtomicU64::new(0)),
@@ -1256,6 +1303,13 @@ impl TransportManager {
         self.session(id).await?.connected_client().await
     }
 
+    pub(crate) async fn about_store(
+        &self,
+        id: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<AboutStore>> {
+        Ok(self.session(id).await?.about.clone().lock_owned().await)
+    }
+
     pub async fn create_session(&self, id: &str) -> Result<SessionInfo> {
         self.create(id, None).await
     }
@@ -1439,6 +1493,24 @@ impl TransportManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn saved_about_is_specific_to_the_account_and_survives_reopening() {
+        let path = std::env::temp_dir().join(format!("rustwa-about-{}.json", std::process::id()));
+        let owner = Jid::pn("12025550101");
+        let other = Jid::pn("12025550102");
+        let mut store = AboutStore::open(path.clone()).await;
+        store.record(&owner, Some("Hello")).await.unwrap();
+        let mut store = AboutStore::open(path.clone()).await;
+        assert_eq!(store.last(&owner), Some(Some("Hello".into())));
+        assert_eq!(store.last(&other), None);
+        store.record(&owner, None).await.unwrap();
+        assert_eq!(
+            AboutStore::open(path.clone()).await.last(&owner),
+            Some(None)
+        );
+        fs::remove_file(path).await.unwrap();
+    }
 
     #[tokio::test]
     async fn contact_projection_persists_removals_and_keeps_owners_separate() {

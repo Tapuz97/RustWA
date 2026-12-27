@@ -1,5 +1,6 @@
 mod account;
 mod admin_api;
+mod agent;
 mod catalog;
 mod groups;
 mod operations;
@@ -772,7 +773,7 @@ impl RustWaServer {
     }
 
     #[tool(
-        description = "Read the linked WhatsApp account's own display name, About, and profile picture information."
+        description = "Read the WhatsApp push name, business name when available, About and profile picture information."
     )]
     async fn get_profile(
         &self,
@@ -785,7 +786,7 @@ impl RustWaServer {
     }
 
     #[tool(
-        description = "Change the linked WhatsApp account's display name with the owner's authorization."
+        description = "Change the WhatsApp push name with the owner's authorization. To change the business name, use WhatsApp Business on the primary phone."
     )]
     async fn set_profile_name(
         &self,
@@ -1184,7 +1185,7 @@ impl RustWaServer {
     }
 
     #[tool(
-        description = "Update selected WhatsApp Business profile fields with the account owner's authorization. Omitted fields are preserved."
+        description = "Update supported WhatsApp Business profile fields with the owner's authorization. Omitted fields are preserved. Change the business name on the primary phone."
     )]
     async fn update_business_profile(
         &self,
@@ -1453,6 +1454,12 @@ impl ServerHandler for RustWaServer {
 }
 
 async fn http_guard(request: Request, next: Next) -> Response {
+    // Never accept an agent credential as access to the trusted local API.
+    if request.headers().contains_key(header::AUTHORIZATION)
+        && !request.uri().path().starts_with("/agent/")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let host = request
         .headers()
         .get(header::HOST)
@@ -1486,7 +1493,7 @@ async fn http_guard(request: Request, next: Next) -> Response {
     response
 }
 
-fn http_router(state: AppState) -> Router {
+fn http_router(state: AppState, agent: agent::Registry, agent_routes: Router) -> Router {
     let mcp_state = state.clone();
     let mcp = StreamableHttpService::new(
         move || {
@@ -1502,7 +1509,7 @@ fn http_router(state: AppState) -> Router {
             .with_max_request_body_bytes(8 * 1024 * 1024)
             .enforce_origin_validation(),
     );
-    Router::new()
+    let router = Router::new()
         .route(
             "/",
             get(|| async { Html(include_str!("../web/index.html")) }),
@@ -1542,7 +1549,10 @@ fn http_router(state: AppState) -> Router {
         )
         .route_service("/mcp", mcp)
         .merge(admin_api::router())
-        .with_state(state)
+        .with_state(state);
+    router
+        .merge(agent.management())
+        .merge(agent_routes)
         .layer(middleware::from_fn(http_guard))
 }
 
@@ -1574,10 +1584,22 @@ fn lock_data_directory(path: &FsPath) -> Result<File, Box<dyn std::error::Error>
 }
 
 async fn serve_http(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
+    let agent =
+        agent::Registry::open(state.clone(), &data_directory(), agent::Config::from_env()?)?;
     let address = state.bind_address.clone();
     let listener = tokio::net::TcpListener::bind(&address).await?;
     eprintln!("RustWA REST, MCP and dashboard listening on http://{address}");
-    axum::serve(listener, http_router(state)).await?;
+    let agent_routes = agent.routes();
+    let dashboard = http_router(state, agent, agent_routes.clone());
+    if let Ok(address) = env::var("RUSTWA_AGENT_ADDRESS") {
+        let listener_agent = tokio::net::TcpListener::bind(&address).await?;
+        tokio::try_join!(
+            axum::serve(listener, dashboard),
+            axum::serve(listener_agent, agent_routes)
+        )?;
+    } else {
+        axum::serve(listener, dashboard).await?;
+    }
     Ok(())
 }
 
@@ -1585,6 +1607,9 @@ async fn serve_http(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data = data_directory();
     let _data_lock = lock_data_directory(&data)?;
+    if env::args().nth(1).as_deref() == Some("login-user") {
+        return agent::provision();
+    }
     let settings = settings::SettingsStore::open(&data).await?;
     let configured = settings.snapshot().await.preferred_bind_address;
     let override_address = env::var("RUSTWA_HTTP_ADDRESS").ok();
@@ -1625,6 +1650,10 @@ mod tests {
     use tower::ServiceExt;
 
     async fn test_router() -> (Router, PathBuf) {
+        test_router_with_agent(None).await
+    }
+
+    async fn test_router_with_agent(config: Option<agent::Config>) -> (Router, PathBuf) {
         let directory = env::temp_dir().join(format!(
             "rustwa-test-{}-{}",
             std::process::id(),
@@ -1633,17 +1662,21 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let transport = TransportManager::open(&directory).await.unwrap();
-        let settings = settings::SettingsStore::open(&directory).await.unwrap();
-        (
-            http_router(AppState {
-                transport,
-                settings,
-                bind_address: HTTP_ADDRESS.to_string(),
-                bind_overridden: false,
-            }),
-            directory,
-        )
+        let router = open_test_router(&directory, config).await;
+        (router, directory)
+    }
+
+    async fn open_test_router(directory: &FsPath, config: Option<agent::Config>) -> Router {
+        let transport = TransportManager::open(directory).await.unwrap();
+        let settings = settings::SettingsStore::open(directory).await.unwrap();
+        let state = AppState {
+            transport,
+            settings,
+            bind_address: HTTP_ADDRESS.to_string(),
+            bind_overridden: false,
+        };
+        let registry = agent::Registry::open(state.clone(), directory, config).unwrap();
+        http_router(state, registry.clone(), registry.routes())
     }
 
     fn mcp_request(host: &str, origin: Option<&str>, message: Value) -> Request<Body> {
@@ -1849,6 +1882,279 @@ mod tests {
                 "Missing MCP tool {name}"
             );
         }
+        drop(router);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_auth_is_required_and_separate_from_local_admin_routes() {
+        let token = "a".repeat(64);
+        let auth = format!("Bearer {token}");
+        let config = agent::Config::new(&token, "business".into(), false).unwrap();
+        let (router, directory) = test_router_with_agent(Some(config)).await;
+        for path in [
+            "/agent/mcp",
+            "/agent/api/v1/session",
+            "/agent/api/v1/messages",
+        ] {
+            for value in ["", "Bearer invalid", "Basic test"] {
+                let mut request = Request::get(path).header("host", HTTP_ADDRESS);
+                if !value.is_empty() {
+                    request = request.header("authorization", value);
+                }
+                let response = router
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+            }
+        }
+        let request = Request::get("/agent/api/v1/session")
+            .header("host", HTTP_ADDRESS)
+            .header("authorization", &auth)
+            .header("authorization", &auth);
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for path in ["/mcp", "/api/v1/settings", "/api/v1/sessions"] {
+            let request = Request::get(path)
+                .header("host", HTTP_ADDRESS)
+                .header("authorization", &auth);
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let request = Request::get("/agent/api/v1/session")
+            .header("host", HTTP_ADDRESS)
+            .header("authorization", &auth)
+            .header("origin", "http://127.0.0.1:18093");
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        drop(router);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_service_is_opt_in_and_send_is_explicit() {
+        let token = "b".repeat(64);
+        let auth = format!("Bearer {token}");
+        assert!(agent::Config::new("short", "business".into(), false).is_err());
+        assert!(agent::Config::new(&token, "../other".into(), false).is_err());
+        let (router, directory) = test_router().await;
+        let request = Request::get("/agent/api/v1/session")
+            .header("host", HTTP_ADDRESS)
+            .header("authorization", &auth);
+        assert_eq!(
+            router
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        fs::remove_dir_all(directory).unwrap();
+        for send in [false, true] {
+            let config = agent::Config::new(&token, "business".into(), send).unwrap();
+            let (router, directory) = test_router_with_agent(Some(config)).await;
+            let mut request = mcp_request(
+                HTTP_ADDRESS,
+                None,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+            );
+            *request.uri_mut() = "/agent/mcp".parse().unwrap();
+            request
+                .headers_mut()
+                .insert(header::AUTHORIZATION, auth.parse().unwrap());
+            let response = decode(router.clone().oneshot(request).await.unwrap()).await;
+            let tools = response["result"]["tools"].as_array().unwrap();
+            let mut names = tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            let mut allowed = vec![
+                "get_session",
+                "list_accounts",
+                "list_chats",
+                "list_messages",
+            ];
+            if send {
+                allowed.push("send_message");
+            }
+            assert_eq!(names, allowed);
+            let request = Request::post("/agent/api/v1/messages")
+                .header("host", HTTP_ADDRESS)
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"recipient":"123","text":"test"}"#))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                if send {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::METHOD_NOT_ALLOWED
+                }
+            );
+            let mut request = mcp_request(
+                HTTP_ADDRESS,
+                None,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_message","arguments":{"recipient":"123","text":"test"}}}),
+            );
+            *request.uri_mut() = "/agent/mcp".parse().unwrap();
+            request
+                .headers_mut()
+                .insert(header::AUTHORIZATION, auth.parse().unwrap());
+            let response = decode(router.clone().oneshot(request).await.unwrap()).await;
+            assert!(response.get("error").is_some() || response["result"]["isError"] == true);
+            drop(router);
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_keys_are_masked_rotatable_and_stay_revoked_across_restart() {
+        let (router, directory) = test_router().await;
+        drop(router);
+        let path = directory.join("business");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("session.sqlite"), "").unwrap();
+        fs::write(path.join("paused"), "").unwrap();
+        let router = open_test_router(&directory, None).await;
+        let base = "/api/v1/sessions/business/agent-key";
+        let post = |path: &str, body: &'static str| {
+            Request::post(path)
+                .header("host", HTTP_ADDRESS)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let get = |path: &str| {
+            Request::get(path)
+                .header("host", HTTP_ADDRESS)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let auth = |token: &str| {
+            Request::get("/agent/api/v1/session")
+                .header("host", HTTP_ADDRESS)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let generate = || post(base, r#"{"allow_send":false}"#);
+        let first = decode(router.clone().oneshot(generate()).await.unwrap()).await;
+        let token = first["token"].as_str().unwrap();
+        assert_eq!(token.len(), 64);
+        assert_eq!(
+            router.clone().oneshot(auth(token)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let status = decode(router.clone().oneshot(get(base)).await.unwrap()).await;
+        assert!(status.get("token").is_none());
+        assert!(status["last_used_at"].is_number());
+        let reveal = decode(
+            router
+                .clone()
+                .oneshot(get(&format!("{base}?reveal=true")))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(reveal["token"], token);
+        let second = decode(router.clone().oneshot(generate()).await.unwrap()).await;
+        let replacement = second["token"].as_str().unwrap();
+        assert_ne!(replacement, token);
+        assert_eq!(
+            router.clone().oneshot(auth(token)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let permissions = post(&format!("{base}/permissions"), r#"{"allow_send":true}"#);
+        let updated = decode(router.clone().oneshot(permissions).await.unwrap()).await;
+        assert_eq!(updated["allow_send"], true);
+        assert!(updated.get("token").is_none());
+        drop(router);
+        let router = open_test_router(&directory, None).await;
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(auth(replacement))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let revoke = post(&format!("{base}/revoke"), "{}");
+        let revoked = decode(router.clone().oneshot(revoke).await.unwrap()).await;
+        assert_eq!(revoked["configured"], false);
+        drop(router);
+        let bootstrap = agent::Config::new(token, "business".into(), false).unwrap();
+        let router = open_test_router(&directory, Some(bootstrap)).await;
+        let status = decode(router.clone().oneshot(get(base)).await.unwrap()).await;
+        assert_eq!(status["configured"], false);
+        drop(router);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_can_read_only_the_assigned_accounts_history() {
+        let (router, directory) = test_router().await;
+        drop(router);
+        for id in ["business", "private"] {
+            let path = directory.join(id);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("session.sqlite"), "").unwrap();
+            fs::write(path.join("paused"), "").unwrap();
+            let message = json!({"id":"test","session_id":id,"chat":"123@s.whatsapp.net","sender":"123@s.whatsapp.net","text":id,"from_me":false,"timestamp":1,"status":"received"});
+            fs::write(path.join("messages.jsonl"), format!("{message}\n")).unwrap();
+        }
+        let token = "b".repeat(64);
+        let config = agent::Config::new(&token, "business".into(), false).unwrap();
+        let router = open_test_router(&directory, Some(config)).await;
+        let auth = format!("Bearer {token}");
+        let request = Request::get("/agent/api/v1/messages?id=private")
+            .header("host", HTTP_ADDRESS)
+            .header("authorization", &auth)
+            .body(Body::empty())
+            .unwrap();
+        let response = decode(router.clone().oneshot(request).await.unwrap()).await;
+        assert_eq!(response["messages"][0]["session_id"], "business");
+        let mut request = mcp_request(
+            HTTP_ADDRESS,
+            None,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_messages","arguments":{"id":"private"}}}),
+        );
+        *request.uri_mut() = "/agent/mcp".parse().unwrap();
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, auth.parse().unwrap());
+        let response = decode(router.clone().oneshot(request).await.unwrap()).await;
+        assert_eq!(
+            response["result"]["structuredContent"]["messages"][0]["session_id"],
+            "business"
+        );
         drop(router);
         fs::remove_dir_all(directory).unwrap();
     }

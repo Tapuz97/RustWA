@@ -9,8 +9,14 @@ services:
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    environment:
+      RUSTWA_AGENT_ADDRESS: 0.0.0.0:18095
+      RUSTWA_AGENT_URL: ${RUSTWA_AGENT_URL:-}
+      RUSTWA_LOGIN_URL: ${RUSTWA_LOGIN_URL:-}
+      RUSTWA_LOGIN_FILE: ${RUSTWA_LOGIN_FILE:-}
     ports:
       - '127.0.0.1:18093:18093'
+      - '127.0.0.1:18095:18095'
     volumes:
       - rustwa-data:/data
 

@@ -18,3 +18,6 @@
 /frontend/node_modules/
 /frontend/dist/
 /.deploy/
+__pycache__/
+agent-keys.json
+login-users.json

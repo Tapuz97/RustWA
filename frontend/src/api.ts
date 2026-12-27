@@ -58,7 +58,7 @@ export interface Chat { id: string; last_message: string; last_timestamp: number
 export interface Message { id: string; session_id: string; chat: string; sender: string; text: string; from_me: boolean; timestamp: number; status: string }
 export interface Health { status: string; name: string; version: string; runtime: string; transport: string; sessions_count: number }
 export interface Deployment { default_country?: string | null; instance_name: string; public_url: string | null; bind_address: string; preferred_bind_address?: string | null; bind_overridden?: boolean; restart_required?: boolean; version: string; mcp_url: string; data_directory?: string }
-export interface Profile { jid: string; name: string; about: string | null; about_status: string; picture_url: string | null; picture_status: string; is_business: boolean }
+export interface Profile { jid: string; name: string; business_name?: string | null; about: string | null; about_status: string; about_source?: "text_status" | "last_saved" | "legacy_status" | "unavailable"; picture_url: string | null; picture_status: string; is_business: boolean | null }
 export interface BusinessProfile {
   description?: string | null; email?: string | null; websites?: string[]; address?: string | null;
   categories?: {id: string; name: string}[];
