@@ -3,7 +3,7 @@ import { Plus, RefreshCw, Pencil, Trash2, Copy, ArrowRight, Smartphone, UserRoun
 import { toast } from "sonner";
 import { isPossiblePhoneNumber } from "react-phone-number-input";
 import { GroupsSettings } from "@/components/groups";
-import { PhoneNumberField, normalizedPhone, phoneRegions } from "@/components/phone-number-field";
+import { DefaultRegionField, PhoneNumberField, normalizedPhone } from "@/components/phone-number-field";
 import { jpegBase64 } from "@/components/profile-image";
 import { ProfilePhotoEditor } from "@/components/profile-photo";
 import { ChatAvatar } from "@/components/chat-avatar";
@@ -51,10 +51,7 @@ function GlobalForm({data,reload}: {data:Deployment;reload:()=>void}) {
     <form className="flex flex-col gap-4" onSubmit={save}><FieldGroup className="gap-4"><Field><FieldLabel htmlFor="instance-name">Instance name</FieldLabel><Input id="instance-name" value={name} onChange={e=>setName(e.target.value)} maxLength={80} required/></Field><Field><FieldLabel htmlFor="public-url">Dashboard URL</FieldLabel><Input id="public-url" type="url" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://example.com/rustwa/"/><FieldDescription>Advertised address for the web interface. Network and DNS are configured by your deployment.</FieldDescription></Field>{data.bind_overridden!==undefined&&<Field><FieldLabel htmlFor="preferred-bind">Preferred local bind</FieldLabel><Input id="preferred-bind" value={bind} onChange={e=>setBind(e.target.value)} placeholder="127.0.0.1:18093" disabled={data.bind_overridden}/><FieldDescription>{data.bind_overridden?"The deployment environment manages the listener.":"Loopback IP and port. A saved change takes effect at restart."}</FieldDescription></Field>}
       <Field>
         <FieldLabel htmlFor="default-country">Default region</FieldLabel>
-        <select id="default-country" className="select-control" value={region} onChange={e=>setRegion(e.target.value)}>
-          <option value="">Automatic</option>
-          {phoneRegions.map(({code, label, prefix})=><option key={code} value={code}>{label} (+{prefix})</option>)}
-        </select>
+        <DefaultRegionField id="default-country" value={region} onChange={setRegion} disabled={mutation.busy}/>
         <FieldDescription>Automatic uses each device’s time zone and browser language. Choose a country to set the starting phone prefix for all accounts.</FieldDescription>
       </Field>
     </FieldGroup>{data.restart_required&&<p className="field-note">Restart required for the preferred bind address to take effect.</p>}<ErrorNote message={mutation.error}/><Button className="self-start" type="submit" disabled={mutation.busy || (name===data.instance_name && url===(data.public_url || "") && bind===(data.preferred_bind_address||"") && region===(data.default_country||""))}>Save changes</Button></form>
