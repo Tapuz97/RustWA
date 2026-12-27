@@ -1,7 +1,7 @@
 import { useRef, useState, type ClipboardEvent, type ComponentType } from "react";
 import { Command } from "cmdk";
 import { getTimezone } from "countries-and-timezones";
-import { Check, ChevronDown, Search } from "lucide-react";
+import { Check, ChevronDown, Globe, Search } from "lucide-react";
 import PhoneInput, { getCountries, getCountryCallingCode, parsePhoneNumber, type Country } from "react-phone-number-input";
 import flags from "react-phone-number-input/flags";
 import labels from "react-phone-number-input/locale/en";
@@ -13,9 +13,12 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 
 const supportedCountries = new Set(getCountries());
 
-export const phoneRegions = getCountries()
-  .map(code => ({ code, label: labels[code], prefix: getCountryCallingCode(code) }))
-  .sort((a, b) => a.label.localeCompare(b.label, "en"));
+const regionOptions: CountryOption[] = [
+  { label: "Automatic" },
+  ...getCountries()
+    .map(value => ({ value, label: labels[value] }))
+    .sort((a, b) => a.label.localeCompare(b.label, "en")),
+];
 
 export function browserCountry(): Country | undefined {
   const regions: Country[] = [];
@@ -42,6 +45,7 @@ export function browserCountry(): Country | undefined {
 
 type CountryOption = { value?: Country; label: string; divider?: boolean };
 type CountrySelectProps = {
+  regionId?: string;
   value?: Country;
   options: CountryOption[];
   onChange: (country?: Country) => void;
@@ -54,24 +58,27 @@ function countryLabel(option: CountryOption) {
   return option.value ? `${option.label} (+${getCountryCallingCode(option.value)})` : option.label;
 }
 
-function CountrySelector({value,options,onChange,iconComponent:Icon,disabled,readOnly}: CountrySelectProps) {
+function CountrySelector({value,options,onChange,iconComponent:Icon,disabled,readOnly,regionId}: CountrySelectProps) {
   const [open,setOpen]=useState(false);
   const selecting=useRef(false);
   const selected=options.find(option=>!option.divider&&option.value===value);
   const label=selected ? countryLabel(selected) : "International";
   function select(option: CountryOption) {
-    selecting.current=true;
+    selecting.current=!regionId;
     setOpen(false);
     onChange(option.value);
   }
   return <Popover open={open} onOpenChange={setOpen}>
     <PopoverTrigger asChild>
-      <Button type="button" variant="ghost" disabled={disabled||readOnly} className="phone-country-trigger" aria-label={`Country code: ${label}`}>
+      <Button type="button" id={regionId} variant={regionId ? "outline" : "ghost"} disabled={disabled||readOnly}
+        className={regionId ? "h-[42px] w-full min-w-0 px-3" : "phone-country-trigger"}
+        aria-label={`${regionId ? "Default region" : "Country code"}: ${label}`}>
         <span className="phone-country-flag" aria-hidden="true"><Icon country={value} label={selected?.label}/></span>
+        {regionId && <span className="min-w-0 flex-1 truncate text-left">{label}</span>}
         <ChevronDown aria-hidden="true"/>
       </Button>
     </PopoverTrigger>
-    <PopoverContent align="start" sideOffset={6} className="phone-country-popover p-0" aria-label="Select country code"
+    <PopoverContent align="start" sideOffset={6} className="phone-country-popover p-0" aria-label={regionId ? "Select default region" : "Select country code"}
       onCloseAutoFocus={event=>{if(selecting.current){event.preventDefault();selecting.current=false;}}}>
       <Command label="Country codes" className="phone-country-command">
         <div className="phone-country-search"><Search aria-hidden="true"/><Command.Input placeholder="Search countries" aria-label="Search countries" autoFocus/></div>
@@ -88,6 +95,22 @@ function CountrySelector({value,options,onChange,iconComponent:Icon,disabled,rea
       </Command>
     </PopoverContent>
   </Popover>;
+}
+
+function RegionIcon({country, label}: {country?: Country; label?: string}) {
+  const Flag = country && flags[country];
+  return Flag ? <Flag title={label || ""}/> : <Globe/>;
+}
+
+export function DefaultRegionField({id, value, onChange, disabled}: {
+  id: string;
+  value: string;
+  onChange: (value: string) => void;
+  disabled?: boolean;
+}) {
+  return <CountrySelector regionId={id} options={regionOptions} iconComponent={RegionIcon} disabled={disabled}
+    value={regionOptions.find(option => option.value === value)?.value}
+    onChange={country => onChange(country || "")}/>;
 }
 
 type PhoneNumberFieldProps = {

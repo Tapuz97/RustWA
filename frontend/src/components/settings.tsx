@@ -3,8 +3,9 @@ import { Plus, RefreshCw, Pencil, Trash2, Copy, ArrowRight, Smartphone, UserRoun
 import { toast } from "sonner";
 import { isPossiblePhoneNumber } from "react-phone-number-input";
 import { GroupsSettings } from "@/components/groups";
-import { PhoneNumberField, normalizedPhone, phoneRegions } from "@/components/phone-number-field";
+import { DefaultRegionField, PhoneNumberField, normalizedPhone } from "@/components/phone-number-field";
 import { jpegBase64 } from "@/components/profile-image";
+import { ProfilePhotoEditor } from "@/components/profile-photo";
 import { ChatAvatar } from "@/components/chat-avatar";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel, FieldDescription } from "@/components/ui/field";
@@ -50,10 +51,7 @@ function GlobalForm({data,reload}: {data:Deployment;reload:()=>void}) {
     <form className="flex flex-col gap-4" onSubmit={save}><FieldGroup className="gap-4"><Field><FieldLabel htmlFor="instance-name">Instance name</FieldLabel><Input id="instance-name" value={name} onChange={e=>setName(e.target.value)} maxLength={80} required/></Field><Field><FieldLabel htmlFor="public-url">Dashboard URL</FieldLabel><Input id="public-url" type="url" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://example.com/rustwa/"/><FieldDescription>Advertised address for the web interface. Network and DNS are configured by your deployment.</FieldDescription></Field>{data.bind_overridden!==undefined&&<Field><FieldLabel htmlFor="preferred-bind">Preferred local bind</FieldLabel><Input id="preferred-bind" value={bind} onChange={e=>setBind(e.target.value)} placeholder="127.0.0.1:18093" disabled={data.bind_overridden}/><FieldDescription>{data.bind_overridden?"The deployment environment manages the listener.":"Loopback IP and port. A saved change takes effect at restart."}</FieldDescription></Field>}
       <Field>
         <FieldLabel htmlFor="default-country">Default region</FieldLabel>
-        <select id="default-country" className="select-control" value={region} onChange={e=>setRegion(e.target.value)}>
-          <option value="">Automatic</option>
-          {phoneRegions.map(({code, label, prefix})=><option key={code} value={code}>{label} (+{prefix})</option>)}
-        </select>
+        <DefaultRegionField id="default-country" value={region} onChange={setRegion} disabled={mutation.busy}/>
         <FieldDescription>Automatic uses each device’s time zone and browser language. Choose a country to set the starting phone prefix for all accounts.</FieldDescription>
       </Field>
     </FieldGroup>{data.restart_required&&<p className="field-note">Restart required for the preferred bind address to take effect.</p>}<ErrorNote message={mutation.error}/><Button className="self-start" type="submit" disabled={mutation.busy || (name===data.instance_name && url===(data.public_url || "") && bind===(data.preferred_bind_address||"") && region===(data.default_country||""))}>Save changes</Button></form>
@@ -68,16 +66,78 @@ function AccountGeneral({session,props}: {session:Session;props:SettingsProps}) 
   <div className="flex gap-2 flex-wrap"><Button variant="outline" onClick={()=>props.sessionAction(session.id,"reconnect")}><RefreshCw/> Reconnect</Button>{connected(session)?<Button variant="outline" onClick={()=>props.sessionAction(session.id,"disconnect")}>Disconnect</Button>:<Button onClick={()=>props.pair(session.id)}><Smartphone/> Link device</Button>}</div></Panel>;
 }
 
-function ProfileForm({data,path,reload}: {data:Profile;path:string;reload:()=>void}){
-  const [name,setName]=useState(data.name || ""),[about,setAbout]=useState(data.about || ""),[file,setFile]=useState<File|null>(null),[imageError,setImageError]=useState("");
-  const mutation=useMutation(reload); const [uploading,setUploading]=useState(false);
-  async function upload(){if(!file||uploading)return;setUploading(true);setImageError("");try{const jpeg_base64=await jpegBase64(file);if(await mutation.run(`${path}/profile/picture`,{jpeg_base64},"Profile photo updated"))setFile(null);}catch(e){setImageError((e as Error).message);}finally{setUploading(false);}}
-  return <Panel title="WhatsApp profile" detail="Changes are synchronized to this WhatsApp account."><div className="account-summary"><PersonAvatar name={data.name || data.jid} picture={data.picture_url}/><div className="min-w-0"><strong>{data.name || humanJid(data.jid)}</strong><div className="mono muted break-all">{humanJid(data.jid)}</div><div className="text-xs muted">Photo: {data.picture_status.replaceAll("_"," ")}</div></div></div>
-    <Field><FieldLabel htmlFor="profile-photo">Profile photo</FieldLabel><Input id="profile-photo" type="file" accept="image/*" onChange={e=>setFile(e.target.files?.[0]||null)}/><div className="flex gap-2"><Button size="sm" disabled={!file||mutation.busy||uploading} onClick={()=>void upload()}>Upload photo</Button><Button size="sm" variant="outline" disabled={mutation.busy||uploading||data.picture_status==="not_found"} onClick={()=>{if(confirm("Remove this WhatsApp profile photo?"))void mutation.run(`${path}/profile/picture/remove`,{},"Profile photo removed");}}>Remove photo</Button></div></Field>
+function ProfileForm({data,path,reload,lastUpload,setLastUpload}: {
+  data:Profile; path:string; reload:()=>void; lastUpload:string|null; setLastUpload:(image:string|null)=>void
+}){
+  const [name,setName]=useState(data.name || ""), [about,setAbout]=useState(data.about || "");
+  const [file,setFile]=useState<File|null>(null);
+  const [imageError,setImageError]=useState("");
+  const [preview,setPreview]=useState(false);
+  const mutation=useMutation(reload);
+  const uploading=!!file;
+  const picture=imageUrl(data.picture_url);
+  const previewImage=picture || lastUpload;
+  function choosePhoto(selected:File) {
+    mutation.reset();
+    setImageError("");
+    if(selected.size>30*1024*1024) {
+      setImageError("Choose an image smaller than 30 MB");
+      return;
+    }
+    setFile(selected);
+  }
+  function closeEditor(){
+    setFile(null);
+    mutation.reset();
+  }
+  return <Panel title="WhatsApp profile" detail="Changes are synchronized to this WhatsApp account.">
+    <div className="account-summary">
+      {previewImage ? <button type="button" aria-label={picture ? "Preview current profile photo" : "Preview last upload"} onClick={()=>setPreview(true)}>
+        <img className="size-10 rounded-full object-cover" src={previewImage} alt="" referrerPolicy="no-referrer"/>
+      </button> : <PersonAvatar name={data.name || data.jid}/>}
+      <div className="min-w-0">
+        <strong>{data.name || humanJid(data.jid)}</strong>
+        <div className="mono muted break-all">{humanJid(data.jid)}</div>
+        <div className="text-xs muted">{picture ? "Select the photo to preview it" : lastUpload ? "Last upload · WhatsApp preview unavailable" : "Photo: "+data.picture_status.replaceAll("_"," ")}</div>
+      </div>
+    </div>
+    {previewImage && <Dialog open={preview} onOpenChange={setPreview}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>{picture ? "Current profile photo" : "Last uploaded photo"}</DialogTitle><DialogDescription>{data.name || humanJid(data.jid)}</DialogDescription></DialogHeader>
+        <img className="max-h-[70dvh] w-full object-contain" src={previewImage} alt="WhatsApp profile photo" referrerPolicy="no-referrer"
+          onError={()=>{setPreview(false);setImageError("This photo could not be loaded. Refresh the profile to request a new link.");}}/>
+      </DialogContent>
+    </Dialog>}
+    <Field>
+      <FieldLabel htmlFor="profile-photo">Profile photo</FieldLabel>
+      <Input id="profile-photo" type="file" accept="image/*" disabled={mutation.busy} onChange={e=>{
+        const selected=e.target.files?.[0];
+        e.target.value="";
+        if(selected)choosePhoto(selected);
+      }}/>
+      <div className="flex gap-2">
+        <Button size="sm" type="button" variant="outline" disabled={mutation.busy||data.picture_status==="not_found"} onClick={()=>{
+          if(confirm("Remove this WhatsApp profile photo?"))void mutation.run(`${path}/profile/picture/remove`,{},"Profile photo removed").then(ok=>{if(ok)setLastUpload(null);});
+        }}>Remove photo</Button>
+      </div>
+    </Field>
+    {file && <ProfilePhotoEditor file={file} onCancel={closeEditor} error={mutation.error}
+      onUpload={async jpeg_base64=>{
+        const ok=await mutation.run(`${path}/profile/picture`,{jpeg_base64},"Profile photo updated");
+        if(ok)setLastUpload("data:image/jpeg;base64,"+jpeg_base64);
+        return ok;
+      }}/>}
     <form className="flex flex-col gap-2" onSubmit={e=>{e.preventDefault();void mutation.run(`${path}/profile/name`,{name},"Profile name updated");}}><Field><FieldLabel htmlFor="profile-name">Name</FieldLabel><div className="flex gap-2"><Input id="profile-name" required value={name} maxLength={256} onChange={e=>setName(e.target.value)}/><Button variant="outline" type="submit" disabled={mutation.busy||uploading||!name.trim()||name.trim()===data.name}><Save/> Save</Button></div></Field></form>
-    <form className="flex flex-col gap-2" onSubmit={e=>{e.preventDefault();void mutation.run(`${path}/profile/about`,{about:about.trim()||null},"About updated");}}><Field><FieldLabel htmlFor="about">About</FieldLabel><Textarea id="about" rows={2} value={about} onChange={e=>setAbout(e.target.value)} placeholder={data.about_status!=="available"?"Current value unavailable":""}/><FieldDescription>{data.about_status!=="available"?"WhatsApp did not provide the current About text.":""}</FieldDescription></Field><Button variant="outline" className="self-start" disabled={mutation.busy||uploading||about===(data.about||"")} type="submit"><Save/> Save About</Button>{data.about_status!=="available"&&<Button type="button" variant="outline" className="self-start" disabled={mutation.busy||uploading} onClick={()=>{if(confirm("Clear the WhatsApp About text?"))void mutation.run(`${path}/profile/about`,{about:null},"About cleared");}}>Clear About</Button>}</form><ErrorNote message={mutation.error||imageError}/></Panel>;
+    <form className="flex flex-col gap-2" onSubmit={e=>{e.preventDefault();void mutation.run(`${path}/profile/about`,{about:about.trim()||null},"About updated");}}><Field><FieldLabel htmlFor="about">About</FieldLabel><Textarea id="about" rows={2} value={about} onChange={e=>setAbout(e.target.value)} placeholder={data.about_status!=="available"?"Current value unavailable":""}/><FieldDescription>{data.about_status!=="available"?"WhatsApp did not provide the current About text.":""}</FieldDescription></Field><Button variant="outline" className="self-start" disabled={mutation.busy||uploading||about===(data.about||"")} type="submit"><Save/> Save About</Button>{data.about_status!=="available"&&<Button type="button" variant="outline" className="self-start" disabled={mutation.busy||uploading} onClick={()=>{if(confirm("Clear the WhatsApp About text?"))void mutation.run(`${path}/profile/about`,{about:null},"About cleared");}}>Clear About</Button>}</form><ErrorNote message={file ? "" : mutation.error||imageError}/></Panel>;
 }
-function ProfileSettings({path}: {path:string}){const r=useResource<Profile>(`${path}/profile`);return r.loading?<Loading/>:r.error?<ErrorNote message={r.error} onRetry={r.reload}/>:r.data?<ProfileForm key={JSON.stringify(r.data)} path={path} data={r.data} reload={r.reload}/>:null;}
+function ProfileSettings({path}: {path:string}){
+  const r=useResource<Profile>(`${path}/profile`);
+  const [lastUpload,setLastUpload]=useState<string|null>(null);
+  if(r.loading)return <Loading/>;
+  if(r.error)return <ErrorNote message={r.error} onRetry={r.reload}/>;
+  return r.data?<ProfileForm key={JSON.stringify(r.data)} path={path} data={r.data} reload={r.reload}
+    lastUpload={lastUpload} setLastUpload={setLastUpload}/>:null;
+}
 
 const weekdays = [ ["sun","Sunday"], ["mon","Monday"], ["tue","Tuesday"], ["wed","Wednesday"], ["thu","Thursday"], ["fri","Friday"], ["sat","Saturday"] ];
 const hourModes = [ ["specific_hours","Specific hours"], ["open_24h","Open 24 hours"], ["appointment_only","Appointment only"] ];
@@ -296,5 +356,5 @@ export function SettingsView(props:SettingsProps){
   const [section,setSection]=useState<string>(props.initialSection||"deployment"),[accountSection,setAccountSection]=useState("general");const session=props.sessions.find(s=>s.id===props.selectedId);const path=session?sessionPath(session.id):"";
   useEffect(()=>{if(!connected(session))setAccountSection("general");},[session?.id,session?.status]);
   const tabs=[{id:"general",label:"General",icon:Smartphone},{id:"profile",label:"Profile",icon:UserRound},{id:"business",label:"Business",icon:Globe},{id:"catalog",label:"Catalog",icon:ShoppingBag},{id:"labels",label:"Labels & lists",icon:Tag},{id:"privacy",label:"Privacy",icon:Shield},{id:"groups",label:"Groups",icon:Users},{id:"contacts",label:"Contacts",icon:Contact}];
-  return <section className="settings-workspace"><div className="settings-header"><h1>Settings</h1><p>Manage your RustWA deployment and linked WhatsApp accounts.</p></div><Tabs orientation="horizontal" value={section} onValueChange={setSection}><TabsList className="section-tabs"><TabsTrigger value="deployment"><Server/> Deployment</TabsTrigger><TabsTrigger value="accounts"><Smartphone/> Accounts</TabsTrigger></TabsList><TabsContent value="deployment" className="settings-content"><DeploymentSettings/></TabsContent><TabsContent value="accounts" className="settings-content"><div className="account-picker"><Field className="flex-1"><FieldLabel htmlFor="account-select">Account</FieldLabel><select id="account-select" className="select-control" disabled={!props.sessions.length} value={session?.id||""} onChange={e=>{props.select(e.target.value);setAccountSection("general");}}><option value="" disabled>Select an account</option>{props.sessions.map(s=><option key={s.id} value={s.id}>{nameOf(s)} ({s.status})</option>)}</select></Field><Button onClick={props.newAccount}><Plus/> Add account</Button></div>{session?<Tabs value={accountSection} onValueChange={setAccountSection}><TabsList className="account-tabs">{tabs.map(t=><TabsTrigger key={t.id} value={t.id} disabled={t.id!=="general"&&!connected(session)}><t.icon/>{t.label}</TabsTrigger>)}</TabsList><div className="account-content" key={session.id}><TabsContent value="general"><AccountGeneral key={`${session.id}:${nameOf(session)}`} session={session} props={props}/></TabsContent>{connected(session)?<><TabsContent value="profile"><ProfileSettings path={path}/></TabsContent><TabsContent value="business"><BusinessSettings path={path}/></TabsContent><TabsContent value="catalog"><CatalogSettings path={path}/></TabsContent><TabsContent value="labels"><LabelsSettings path={path}/></TabsContent><TabsContent value="privacy"><PrivacySettings path={path}/></TabsContent><TabsContent value="groups"><GroupsSettings path={path} openChat={jid=>props.openChat(session.id,jid)}/></TabsContent><TabsContent value="contacts"><ContactsSettings path={path} openChat={jid=>props.openChat(session.id,jid)}/></TabsContent></>:null}</div></Tabs>:<Empty title="No linked accounts" detail="Add an account to manage your WhatsApp settings."/>}</TabsContent></Tabs></section>;
+  return <section className="settings-workspace"><div className="settings-header"><h1>Settings</h1><p>Manage your RustWA deployment and linked WhatsApp accounts.</p></div><Tabs orientation="horizontal" value={section} onValueChange={setSection}><TabsList className="section-tabs"><TabsTrigger value="deployment"><Server/> Deployment</TabsTrigger><TabsTrigger value="accounts"><Smartphone/> Accounts</TabsTrigger></TabsList><TabsContent value="deployment" className="settings-content"><DeploymentSettings/></TabsContent><TabsContent value="accounts" className="settings-content"><div className="account-picker"><Field className="flex-1"><FieldLabel htmlFor="account-select">Account</FieldLabel><select id="account-select" className="select-control" disabled={!props.sessions.length} value={session?.id||""} onChange={e=>{props.select(e.target.value);setAccountSection("general");}}><option value="" disabled>Select an account</option>{props.sessions.map(s=><option key={s.id} value={s.id}>{nameOf(s)} ({s.status})</option>)}</select></Field><Button onClick={props.newAccount}><Plus/> Add account</Button></div>{session?<Tabs value={accountSection} onValueChange={setAccountSection}><TabsList className="account-tabs">{tabs.map(t=><TabsTrigger key={t.id} value={t.id} disabled={t.id!=="general"&&!connected(session)}><t.icon/>{t.label}</TabsTrigger>)}</TabsList><div className="account-content" key={session.id}><TabsContent value="general"><AccountGeneral key={`${session.id}:${nameOf(session)}`} session={session} props={props}/></TabsContent>{connected(session)?<><TabsContent value="profile"><ProfileSettings key={path} path={path}/></TabsContent><TabsContent value="business"><BusinessSettings path={path}/></TabsContent><TabsContent value="catalog"><CatalogSettings path={path}/></TabsContent><TabsContent value="labels"><LabelsSettings path={path}/></TabsContent><TabsContent value="privacy"><PrivacySettings path={path}/></TabsContent><TabsContent value="groups"><GroupsSettings path={path} openChat={jid=>props.openChat(session.id,jid)}/></TabsContent><TabsContent value="contacts"><ContactsSettings path={path} openChat={jid=>props.openChat(session.id,jid)}/></TabsContent></>:null}</div></Tabs>:<Empty title="No linked accounts" detail="Add an account to manage your WhatsApp settings."/>}</TabsContent></Tabs></section>;
 }
