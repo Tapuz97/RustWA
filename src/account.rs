@@ -6,12 +6,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use whatsapp_rust::prelude::Client;
 use whatsapp_rust::wacore::iq::business::BusinessProfileUpdateSpec;
+use whatsapp_rust::wacore::iq::contacts::ProfilePictureError;
 use whatsapp_rust::wacore::iq::mex_operations::biz_get_categories;
 use whatsapp_rust::{
     BlockingError, BusinessError, BusinessHourMode, BusinessHoursConfig, BusinessHoursUpdate,
-    BusinessProfileUpdate, CatalogOptions, ChatLabelsSyncState, CollectionOptions, DayOfWeek, Jid,
-    Product, ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
-    PushNameOutcome, TextStatusExpiry, WAPatchName,
+    BusinessProfileUpdate, CatalogOptions, ChatLabelsSyncState, CollectionOptions, ContactError,
+    DayOfWeek, IqError, Jid, Product, ProfileError, ProfilePictureLookup, ProfilePictureRequest,
+    ProfilePictureTarget, ProfilePictureType, PushNameOutcome, TextStatusExpiry, WAPatchName,
 };
 
 pub use crate::catalog::{
@@ -114,6 +115,10 @@ pub async fn get_chat_avatar(
             ))
             .await;
     }
+    Ok(picture_result(picture))
+}
+
+fn picture_result(picture: std::result::Result<ProfilePictureLookup, ContactError>) -> ChatAvatar {
     let (url, status) = match picture {
         Ok(ProfilePictureLookup::Found(picture))
             if picture.url.starts_with("https://")
@@ -126,10 +131,63 @@ pub async fn get_chat_avatar(
         Ok(ProfilePictureLookup::Unchanged) => (None, "unchanged"),
         _ => (None, "unavailable"),
     };
-    Ok(ChatAvatar {
+    ChatAvatar {
         url,
         status: status.into(),
-    })
+    }
+}
+
+fn can_try_preview(full: &std::result::Result<ProfilePictureLookup, ContactError>) -> bool {
+    match full {
+        Ok(ProfilePictureLookup::NotFound) => true,
+        Err(ContactError::Iq(IqError::ServerError { code, .. })) => {
+            matches!(code, 400 | 405 | 406 | 415 | 501)
+        }
+        Err(ContactError::Iq(IqError::ParseError(error))) => {
+            match error.downcast_ref::<ProfilePictureError>() {
+                Some(ProfilePictureError::NotAllowed) => true,
+                Some(ProfilePictureError::Remote { code, .. }) => {
+                    matches!(code.as_str(), "400" | "405" | "406" | "415" | "501")
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+async fn own_picture(client: &Client, jid: &Jid) -> ChatAvatar {
+    let pictures = client.pictures();
+    let target = ProfilePictureTarget::Contact(jid);
+    let full = pictures
+        .lookup(ProfilePictureRequest::new(target, ProfilePictureType::Full))
+        .await;
+    // A full-size image may be unavailable while its thumbnail is supported.
+    // Never retry a privacy denial, rate limit or network failure.
+    if !can_try_preview(&full) {
+        return picture_result(full);
+    }
+    let preview = pictures
+        .lookup(ProfilePictureRequest::new(
+            target,
+            ProfilePictureType::Preview,
+        ))
+        .await;
+    if matches!(full, Ok(ProfilePictureLookup::NotFound))
+        && matches!(preview, Ok(ProfilePictureLookup::NotFound))
+        && let Some(lid) = client.lid()
+        && lid != *jid
+    {
+        return picture_result(
+            pictures
+                .lookup(ProfilePictureRequest::new(
+                    ProfilePictureTarget::Contact(&lid),
+                    ProfilePictureType::Preview,
+                ))
+                .await,
+        );
+    }
+    picture_result(preview)
 }
 
 /// Locally stored display name plus online profile information. Network or
@@ -139,14 +197,10 @@ pub async fn get_profile(manager: &TransportManager, id: &str) -> Result<Account
     let client = manager.client_for(id).await?;
     let jid = own_jid(&client)?;
     let contacts = client.contacts();
-    let pictures = client.pictures();
     let requested = [jid.clone()];
     let (info, picture) = tokio::join!(
         contacts.get_user_info(&requested),
-        pictures.lookup(ProfilePictureRequest::new(
-            ProfilePictureTarget::Contact(&jid),
-            ProfilePictureType::Full,
-        )),
+        own_picture(&client, &jid),
     );
     let info = info.ok().and_then(|mut values| {
         values.remove(&jid).or_else(|| {
@@ -171,22 +225,13 @@ pub async fn get_profile(manager: &TransportManager, id: &str) -> Result<Account
         ),
         None => (None, "unavailable", None),
     };
-    let (picture_url, picture_status) = match picture {
-        Ok(ProfilePictureLookup::Found(picture)) if picture.url.starts_with("https://") => {
-            (Some(picture.url), "available")
-        }
-        Ok(ProfilePictureLookup::NotFound) => (None, "not_found"),
-        Ok(ProfilePictureLookup::NotAuthorized) => (None, "not_authorized"),
-        Ok(ProfilePictureLookup::Unchanged) => (None, "unchanged"),
-        _ => (None, "unavailable"),
-    };
     Ok(AccountProfile {
         jid: jid.to_string(),
         name: client.push_name(),
         about,
         about_status: about_status.into(),
-        picture_url,
-        picture_status: picture_status.into(),
+        picture_url: picture.url,
+        picture_status: picture.status,
         is_business,
     })
 }
@@ -246,12 +291,48 @@ pub async fn set_profile_picture(
 ) -> Result<OperationResult> {
     validate_profile_jpeg(&data)?;
     let client = manager.client_for(id).await?;
-    client
-        .profile()
-        .set_profile_picture(data)
-        .await
-        .map_err(|_| unavailable("WhatsApp could not update the profile picture"))?;
-    Ok(success())
+    match client.profile().set_profile_picture(data).await {
+        Ok(_) => Ok(success()),
+        // An IQ result without a picture ID is not a confirmed update.
+        Err(ProfileError::Iq(IqError::ParseError(error)))
+            if matches!(
+                error.downcast_ref::<ProfilePictureError>(),
+                Some(ProfilePictureError::MissingId | ProfilePictureError::MissingPicture)
+            ) =>
+        {
+            Ok(OperationResult {
+                status: "sync_pending".into(),
+            })
+        }
+        Err(error) => Err(profile_picture_error(error)),
+    }
+}
+
+fn profile_picture_error(error: ProfileError) -> TransportError {
+    match error {
+        ProfileError::Iq(IqError::ServerError {
+            code: 400 | 413 | 415 | 422,
+            ..
+        }) => invalid("WhatsApp rejected the photo. Use a square 640 × 640 JPEG under 5 MiB."),
+        ProfileError::Iq(IqError::ServerError {
+            code: 401 | 403 | 405,
+            ..
+        }) => {
+            unavailable("WhatsApp denied this photo change. Try changing it on the linked phone.")
+        }
+        ProfileError::Iq(IqError::ServerError { code: 429, .. }) => {
+            unavailable("WhatsApp limited photo changes. Wait before trying again.")
+        }
+        ProfileError::Iq(IqError::Timeout) => unavailable(
+            "WhatsApp did not confirm the photo change. Refresh the profile before retrying.",
+        ),
+        ProfileError::Iq(IqError::NotConnected | IqError::Disconnected(_)) => {
+            unavailable("WhatsApp disconnected. Reconnect the account before changing its photo.")
+        }
+        _ => unavailable(
+            "WhatsApp could not change the profile photo. Refresh the profile and try again.",
+        ),
+    }
 }
 
 pub(crate) fn validate_profile_jpeg(data: &[u8]) -> Result<()> {
@@ -276,7 +357,7 @@ pub async fn remove_profile_picture(
         .profile()
         .remove_profile_picture()
         .await
-        .map_err(|_| unavailable("WhatsApp could not remove the profile picture"))?;
+        .map_err(profile_picture_error)?;
     Ok(success())
 }
 
@@ -1220,6 +1301,57 @@ pub async fn list_labels(manager: &TransportManager, id: &str) -> Result<LabelsV
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_photo_preview_fallback_is_limited_to_missing_or_unsupported_images() {
+        assert!(can_try_preview(&Ok(ProfilePictureLookup::NotFound)));
+        assert!(!can_try_preview(&Ok(ProfilePictureLookup::NotAuthorized)));
+        assert!(!can_try_preview(&Err(ContactError::Iq(IqError::Timeout))));
+        let picture_error = |error| Err(ContactError::Iq(IqError::ParseError(Box::new(error))));
+        assert!(can_try_preview(&picture_error(
+            ProfilePictureError::NotAllowed
+        )));
+        assert!(!can_try_preview(&picture_error(
+            ProfilePictureError::ServerError
+        )));
+        for code in ["401", "403", "429"] {
+            assert!(!can_try_preview(&picture_error(
+                ProfilePictureError::Remote {
+                    code: code.into(),
+                    text: String::new(),
+                }
+            )));
+        }
+    }
+
+    #[test]
+    fn profile_picture_errors_are_actionable_without_exposing_protocol_details() {
+        let disconnected = profile_picture_error(ProfileError::Iq(IqError::NotConnected));
+        assert!(disconnected.to_string().contains("Reconnect"));
+        let timeout = profile_picture_error(ProfileError::Iq(IqError::Timeout));
+        assert!(timeout.to_string().contains("Refresh"));
+        let unexpected = profile_picture_error(ProfileError::InvalidArgument("private".into()));
+        assert!(!unexpected.to_string().contains("private"));
+    }
+
+    #[test]
+    fn profile_picture_urls_must_be_https_and_free_of_control_characters() {
+        for url in ["http://example.test/photo", "https://example.test/\nphoto"] {
+            let picture = whatsapp_rust::ProfilePicture {
+                id: "1".into(),
+                url: url.into(),
+                direct_path: None,
+                hash: None,
+            };
+            let avatar = picture_result(Ok(ProfilePictureLookup::Found(picture)));
+            assert_eq!(avatar.status, "unavailable");
+            assert!(avatar.url.is_none());
+        }
+        assert_eq!(
+            picture_result(Ok(ProfilePictureLookup::NotAuthorized)).status,
+            "not_authorized"
+        );
+    }
 
     #[test]
     fn valid_contact_mutations_are_bounded_and_direct() {
