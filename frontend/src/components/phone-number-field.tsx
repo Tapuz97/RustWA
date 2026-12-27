@@ -1,22 +1,43 @@
 import { useRef, useState, type ClipboardEvent, type ComponentType } from "react";
 import { Command } from "cmdk";
+import { getTimezone } from "countries-and-timezones";
 import { Check, ChevronDown, Search } from "lucide-react";
 import PhoneInput, { getCountries, getCountryCallingCode, parsePhoneNumber, type Country } from "react-phone-number-input";
 import flags from "react-phone-number-input/flags";
+import labels from "react-phone-number-input/locale/en";
 import "react-phone-number-input/style.css";
+import type { Deployment } from "@/api";
+import { Loading, useResource } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 const supportedCountries = new Set(getCountries());
 
+export const phoneRegions = getCountries()
+  .map(code => ({ code, label: labels[code], prefix: getCountryCallingCode(code) }))
+  .sort((a, b) => a.label.localeCompare(b.label, "en"));
+
 export function browserCountry(): Country | undefined {
+  const regions: Country[] = [];
+  let likely: Country | undefined;
   for (const locale of navigator.languages.length ? navigator.languages : [navigator.language]) {
     try {
-      const region = new Intl.Locale(locale).maximize().region as Country | undefined;
-      if (region && supportedCountries.has(region)) return region;
+      const language = new Intl.Locale(locale);
+      const region = language.region as Country | undefined;
+      if (region && supportedCountries.has(region)) regions.push(region);
+      const inferred = language.maximize().region as Country | undefined;
+      if (!likely && inferred && supportedCountries.has(inferred)) likely = inferred;
     } catch { /* Try the next browser language. */ }
   }
-  return undefined;
+
+  // English is often a browser default. The device time zone is a better
+  // location signal, and a regional locale can disambiguate shared zones.
+  const zone = getTimezone(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const zoneCountries: readonly string[] = zone?.countries ?? [];
+  const countries = zoneCountries.filter((code): code is Country => supportedCountries.has(code as Country));
+  if (countries.length) return regions.find(region => countries.includes(region)) ?? countries[0];
+
+  return regions[0] ?? likely;
 }
 
 type CountryOption = { value?: Country; label: string; divider?: boolean };
@@ -69,8 +90,24 @@ function CountrySelector({value,options,onChange,iconComponent:Icon,disabled,rea
   </Popover>;
 }
 
-export function PhoneNumberField({id,value,onChange,required,invalid}:{id:string;value:string;onChange:(value:string)=>void;required?:boolean;invalid?:boolean}) {
-  const [initialCountry]=useState(browserCountry);
+type PhoneNumberFieldProps = {
+  id: string;
+  value: string;
+  onChange: (value: string) => void;
+  required?: boolean;
+  invalid?: boolean;
+};
+
+export function PhoneNumberField(props: PhoneNumberFieldProps) {
+  const { data, loading } = useResource<Deployment>("/api/v1/settings");
+  const [automatic] = useState(browserCountry);
+  const configured = data?.default_country as Country | undefined;
+  if (loading) return <Loading/>;
+  const initialCountry = configured && supportedCountries.has(configured) ? configured : automatic;
+  return <PhoneField {...props} initialCountry={initialCountry}/>;
+}
+
+function PhoneField({id,value,onChange,required,invalid,initialCountry}: PhoneNumberFieldProps & {initialCountry?: Country}) {
   const countryRef=useRef(initialCountry);
   return <PhoneInput id={id} defaultCountry={initialCountry} international countryCallingCodeEditable={false} countrySelectComponent={CountrySelector} flags={flags}
     value={value||undefined} onChange={number=>onChange(number||"")} onCountryChange={country=>{countryRef.current=country;}}

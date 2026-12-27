@@ -3,7 +3,7 @@ import { Plus, RefreshCw, Pencil, Trash2, Copy, ArrowRight, Smartphone, UserRoun
 import { toast } from "sonner";
 import { isPossiblePhoneNumber } from "react-phone-number-input";
 import { GroupsSettings } from "@/components/groups";
-import { PhoneNumberField, normalizedPhone } from "@/components/phone-number-field";
+import { PhoneNumberField, normalizedPhone, phoneRegions } from "@/components/phone-number-field";
 import { jpegBase64 } from "@/components/profile-image";
 import { ChatAvatar } from "@/components/chat-avatar";
 import { Button } from "@/components/ui/button";
@@ -35,10 +35,28 @@ function useMutation(reload?: ()=>void) {
 
 function GlobalForm({data,reload}: {data:Deployment;reload:()=>void}) {
   const [name,setName]=useState(data.instance_name), [url,setUrl]=useState(data.public_url || ""), [bind,setBind]=useState(data.preferred_bind_address || "");
+  const [region,setRegion]=useState(data.default_country || "");
   const mutation=useMutation(reload);
-  function save(e:FormEvent){e.preventDefault();void mutation.run("/api/v1/settings",{instance_name:name,public_url:url.trim()||null,...(data.bind_overridden===false ? {preferred_bind_address:bind.trim()||null} : {})});}
+  function save(e:FormEvent) {
+    e.preventDefault();
+    void mutation.run("/api/v1/settings", {
+      instance_name: name,
+      public_url: url.trim() || null,
+      default_country: region || null,
+      ...(data.bind_overridden===false ? {preferred_bind_address:bind.trim()||null} : {}),
+    });
+  }
   return <><Panel title="Deployment" detail="Manage how this RustWA instance is identified and reached.">
-    <form className="flex flex-col gap-4" onSubmit={save}><FieldGroup className="gap-4"><Field><FieldLabel htmlFor="instance-name">Instance name</FieldLabel><Input id="instance-name" value={name} onChange={e=>setName(e.target.value)} maxLength={80} required/></Field><Field><FieldLabel htmlFor="public-url">Dashboard URL</FieldLabel><Input id="public-url" type="url" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://example.com/rustwa/"/><FieldDescription>Advertised address for the web interface. Network and DNS are configured by your deployment.</FieldDescription></Field>{data.bind_overridden!==undefined&&<Field><FieldLabel htmlFor="preferred-bind">Preferred local bind</FieldLabel><Input id="preferred-bind" value={bind} onChange={e=>setBind(e.target.value)} placeholder="127.0.0.1:18093" disabled={data.bind_overridden}/><FieldDescription>{data.bind_overridden?"The deployment environment manages the listener.":"Loopback IP and port. A saved change takes effect at restart."}</FieldDescription></Field>}</FieldGroup>{data.restart_required&&<p className="field-note">Restart required for the preferred bind address to take effect.</p>}<ErrorNote message={mutation.error}/><Button className="self-start" type="submit" disabled={mutation.busy || (name===data.instance_name && url===(data.public_url || "") && bind===(data.preferred_bind_address||""))}>Save changes</Button></form>
+    <form className="flex flex-col gap-4" onSubmit={save}><FieldGroup className="gap-4"><Field><FieldLabel htmlFor="instance-name">Instance name</FieldLabel><Input id="instance-name" value={name} onChange={e=>setName(e.target.value)} maxLength={80} required/></Field><Field><FieldLabel htmlFor="public-url">Dashboard URL</FieldLabel><Input id="public-url" type="url" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://example.com/rustwa/"/><FieldDescription>Advertised address for the web interface. Network and DNS are configured by your deployment.</FieldDescription></Field>{data.bind_overridden!==undefined&&<Field><FieldLabel htmlFor="preferred-bind">Preferred local bind</FieldLabel><Input id="preferred-bind" value={bind} onChange={e=>setBind(e.target.value)} placeholder="127.0.0.1:18093" disabled={data.bind_overridden}/><FieldDescription>{data.bind_overridden?"The deployment environment manages the listener.":"Loopback IP and port. A saved change takes effect at restart."}</FieldDescription></Field>}
+      <Field>
+        <FieldLabel htmlFor="default-country">Default region</FieldLabel>
+        <select id="default-country" className="select-control" value={region} onChange={e=>setRegion(e.target.value)}>
+          <option value="">Automatic</option>
+          {phoneRegions.map(({code, label, prefix})=><option key={code} value={code}>{label} (+{prefix})</option>)}
+        </select>
+        <FieldDescription>Automatic uses each device’s time zone and browser language. Choose a country to set the starting phone prefix for all accounts.</FieldDescription>
+      </Field>
+    </FieldGroup>{data.restart_required&&<p className="field-note">Restart required for the preferred bind address to take effect.</p>}<ErrorNote message={mutation.error}/><Button className="self-start" type="submit" disabled={mutation.busy || (name===data.instance_name && url===(data.public_url || "") && bind===(data.preferred_bind_address||"") && region===(data.default_country||""))}>Save changes</Button></form>
   </Panel><Panel title="Runtime" detail="Effective settings for the running service."><dl className="key-values"><div><dt>Bind address</dt><dd className="mono">{data.bind_address}</dd></div><div><dt>Version</dt><dd className="mono">{data.version}</dd></div>{data.data_directory&&<div><dt>State directory</dt><dd className="mono break-all">{data.data_directory}</dd></div>}<div><dt>MCP endpoint</dt><dd className="mono break-all">{mcpUrl || data.mcp_url}</dd></div></dl><p className="field-note">Binding and storage are controlled by the service configuration. Changes require restarting the service.</p><Button size="sm" variant="outline" onClick={()=>{void navigator.clipboard.writeText(mcpUrl || data.mcp_url).then(()=>toast.success("MCP URL copied"),()=>toast.error("Clipboard unavailable"));}}><Copy/> Copy endpoint</Button></Panel></>;
 }
 function DeploymentSettings(){const resource=useResource<Deployment>("/api/v1/settings");if(resource.loading)return <Loading/>;if(resource.error)return <ErrorNote message={resource.error} onRetry={resource.reload}/>;return resource.data?<GlobalForm key={JSON.stringify(resource.data)} data={resource.data} reload={resource.reload}/>:null;}

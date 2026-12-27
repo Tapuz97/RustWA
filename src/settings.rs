@@ -24,6 +24,8 @@ pub struct Settings {
     pub public_url: Option<String>,
     /// Preferred native loopback listener, applied when no deployment override is set.
     pub preferred_bind_address: Option<String>,
+    /// Country for new phone numbers. None uses automatic region detection.
+    pub default_country: Option<String>,
     /// Friendly account names keyed by immutable session IDs.
     pub session_names: BTreeMap<String, String>,
 }
@@ -34,6 +36,7 @@ impl Default for Settings {
             instance_name: "RustWA".into(),
             public_url: None,
             preferred_bind_address: None,
+            default_country: None,
             session_names: BTreeMap::new(),
         }
     }
@@ -45,6 +48,20 @@ pub struct UpdateSettings {
     /// Optional browser-facing URL. This only advertises a deployment address.
     pub public_url: Option<String>,
     pub preferred_bind_address: Option<String>,
+    /// Two-letter phone region. Omit to keep the current setting or send null for automatic detection.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_default_country",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub default_country: Option<Option<String>>,
+}
+
+fn deserialize_default_country<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,10 +148,17 @@ impl SettingsStore {
         let public_url = normalize_public_url(input.public_url.as_deref())?;
         let preferred_bind_address =
             normalize_bind_address(input.preferred_bind_address.as_deref())?;
+        let default_country = input
+            .default_country
+            .map(|country| normalize_country(country.as_deref()))
+            .transpose()?;
         self.modify(move |settings| {
             settings.instance_name = instance_name;
             settings.public_url = public_url;
             settings.preferred_bind_address = preferred_bind_address;
+            if let Some(country) = default_country {
+                settings.default_country = country;
+            }
         })
         .await
     }
@@ -180,11 +204,37 @@ fn normalize_settings(settings: &mut Settings) -> Result<()> {
     settings.public_url = normalize_public_url(settings.public_url.as_deref())?;
     settings.preferred_bind_address =
         normalize_bind_address(settings.preferred_bind_address.as_deref())?;
+    settings.default_country = normalize_country(settings.default_country.as_deref())?;
     for (id, name) in &mut settings.session_names {
         validate_session_id(id)?;
         *name = normalize_name(name)?;
     }
     Ok(())
+}
+
+fn normalize_country(input: Option<&str>) -> Result<Option<String>> {
+    // Match the phone picker's libphonenumber regions, including AC, TA and XK.
+    const PHONE_REGIONS: &str = "
+        AC AD AE AF AG AI AL AM AO AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BW BY BZ
+        CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET
+        FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GT GU GW GY HK HN HR HT HU
+        ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY
+        MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ
+        OM PA PE PF PG PH PK PL PM PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ
+        TA TC TD TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW";
+    let Some(value) = input.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let code = value.to_ascii_uppercase();
+    if !PHONE_REGIONS
+        .split_ascii_whitespace()
+        .any(|region| region == code)
+    {
+        return Err(SettingsError::invalid(
+            "Use a supported two-letter phone region code",
+        ));
+    }
+    Ok(Some(code))
 }
 
 fn normalize_name(input: &str) -> Result<String> {
@@ -351,6 +401,7 @@ mod tests {
                 instance_name: " My RustWA ".into(),
                 public_url: Some("https://example.com/rustwa/".into()),
                 preferred_bind_address: Some("127.0.0.1:18094".into()),
+                default_country: Some(Some(" il ".into())),
             })
             .await
             .unwrap();
@@ -358,6 +409,7 @@ mod tests {
         let reopened = SettingsStore::open(&directory).await.unwrap();
         let settings = reopened.snapshot().await;
         assert_eq!(settings.instance_name, "My RustWA");
+        assert_eq!(settings.default_country.as_deref(), Some("IL"));
         assert_eq!(
             settings.preferred_bind_address.as_deref(),
             Some("127.0.0.1:18094")
@@ -383,6 +435,46 @@ mod tests {
                 .session_names
                 .is_empty()
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_country_preserves_legacy_updates_and_supports_reset() {
+        let directory = fresh_directory();
+        fs::write(
+            directory.join(SETTINGS_FILE),
+            r#"{"instance_name":"Legacy"}"#,
+        )
+        .unwrap();
+        let store = SettingsStore::open(&directory).await.unwrap();
+        assert_eq!(store.snapshot().await.default_country, None);
+        let update = |json| serde_json::from_value::<UpdateSettings>(json).unwrap();
+        store
+            .update(update(
+                serde_json::json!({"instance_name":"Legacy","default_country":"IL"}),
+            ))
+            .await
+            .unwrap();
+        store
+            .update(update(serde_json::json!({"instance_name":"Renamed"})))
+            .await
+            .unwrap();
+        let invalid = update(serde_json::json!({"instance_name":"Invalid","default_country":"ZZ"}));
+        assert_eq!(
+            store.update(invalid).await.unwrap_err().kind,
+            SettingsErrorKind::InvalidInput
+        );
+        let current = store.snapshot().await;
+        assert_eq!(current.instance_name, "Renamed");
+        assert_eq!(current.default_country.as_deref(), Some("IL"));
+        store
+            .update(update(
+                serde_json::json!({"instance_name":"Renamed","default_country":null}),
+            ))
+            .await
+            .unwrap();
+        let reopened = SettingsStore::open(&directory).await.unwrap();
+        assert_eq!(reopened.snapshot().await.default_country, None);
         fs::remove_dir_all(directory).unwrap();
     }
 
