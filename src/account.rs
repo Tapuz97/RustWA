@@ -158,7 +158,9 @@ fn can_try_preview(full: &std::result::Result<ProfilePictureLookup, ContactError
 
 async fn own_picture(client: &Client, jid: &Jid) -> ChatAvatar {
     let pictures = client.pictures();
-    let target = ProfilePictureTarget::Contact(jid);
+    // The linked device has its own JID suffix. Photos belong to the account.
+    let account = jid.to_non_ad();
+    let target = ProfilePictureTarget::Contact(&account);
     let full = pictures
         .lookup(ProfilePictureRequest::new(target, ProfilePictureType::Full))
         .await;
@@ -175,8 +177,8 @@ async fn own_picture(client: &Client, jid: &Jid) -> ChatAvatar {
         .await;
     if matches!(full, Ok(ProfilePictureLookup::NotFound))
         && matches!(preview, Ok(ProfilePictureLookup::NotFound))
-        && let Some(lid) = client.lid()
-        && lid != *jid
+        && let Some(lid) = client.lid().map(|id| id.to_non_ad())
+        && lid != account
     {
         return picture_result(
             pictures
