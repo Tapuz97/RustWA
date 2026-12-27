@@ -744,7 +744,7 @@ impl RustWaServer {
     }
 
     #[tool(
-        description = "Update the RustWA instance name and advertised browser URL. The host network binding is managed by deployment configuration."
+        description = "Update the RustWA instance name, advertised browser URL and optional default phone region. Set default_country to a two-letter country code or null for automatic detection."
     )]
     async fn update_settings(
         &self,
@@ -1698,11 +1698,12 @@ mod tests {
             Request::post("/api/v1/settings")
                 .header("host", HTTP_ADDRESS)
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"instance_name":"Office gateway","public_url":"https://gateway.example.com/rustwa/"}"#))
+                .body(Body::from(r#"{"instance_name":"Office gateway","public_url":"https://gateway.example.com/rustwa/","default_country":"IL"}"#))
                 .unwrap(),
         ).await.unwrap();
         let rest = decode(rest).await;
         assert_eq!(rest["instance_name"], "Office gateway");
+        assert_eq!(rest["default_country"], "IL");
         assert_eq!(rest["bind_address"], HTTP_ADDRESS);
         let mcp = router.clone().oneshot(mcp_request(HTTP_ADDRESS, None, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_settings","arguments":{}}}))).await.unwrap();
         assert_eq!(decode(mcp).await["result"]["structuredContent"], rest);

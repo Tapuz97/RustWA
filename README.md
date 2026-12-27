@@ -162,7 +162,7 @@ Use the executable's actual absolute path (`rustwa.exe` on Windows). For stdio-o
 | `list_chats` | `id` | Recorded chats and latest recorded messages |
 | `list_messages` | `id`, optional `chat`, optional `limit` | Recorded messages, optionally filtered by chat JID |
 | `send_message` | `id`, `recipient`, `text` | Send a real text message to an international phone number or chat JID |
-| `get_settings`, `update_settings` | `instance_name`, `public_url`, optional `preferred_bind_address` on update | Read/update deployment settings |
+| `get_settings`, `update_settings` | `instance_name`, `public_url`, optional `preferred_bind_address` and `default_country` on update | Read/update deployment settings |
 | `rename_session` | `id`, `name` | Change the local account display name, preserving the session ID |
 | `get_profile`, `set_profile_name`, `set_profile_about` | `id`, plus `name` or `about` for writes | Manage the account's WhatsApp profile |
 | `set_profile_picture`, `remove_profile_picture` | `id`, `jpeg_base64` for upload | Change or remove the account photo |
@@ -286,7 +286,9 @@ For sending, POST the following JSON to `/api/v1/sessions/business/messages`, re
 - Persistent multi-account linked-device sessions, QR and phone-code pairing, reconnect and disconnect controls.
 - Direct and group text messaging, incoming and outgoing message records, history synchronization provided by the linked-device transport, and delivery/read receipt events.
 - Verified linked-device identity mappings unify phone-number and LID chat aliases while retaining the original journal records.
-- Recipient/contact avatars, locale-aware phone-country selection, a shadcn browser client, deployment settings and account management.
+- Recipient/contact avatars, a shadcn browser client, deployment settings and account management.
+- **Settings → Deployment → Default region** starts on **Automatic**, which uses the browser time zone and language preferences to choose a phone prefix. Select a country to set a shared starting prefix for all accounts. Users can still choose another country in each phone field.
+- To set the region through `POST /api/v1/settings` or `update_settings`, include `"default_country": "IL"` for Israel (+972). Use `null` to restore automatic detection or omit the field to keep the current setting.
 - WhatsApp profile, business profile, read-only product catalogs and collections, privacy, custom lists, labels, chat actions and group administration.
 - See the [capability matrix](docs/capabilities.md) for the remaining feature groups and linked-device limitations.
 
